@@ -1,6 +1,7 @@
 use crate::protocol::layout::*;
 use crate::{native::*, protocol::*};
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
+use std::sync::mpsc;
 use std::{cell::Cell, rc::Rc};
 use windows::Win32::{
     Foundation::*,
@@ -10,6 +11,7 @@ use windows::Win32::{
 
 const EVENT: u32 = WM_APP + 1;
 const INPUT: u32 = WM_APP + 2;
+const DESTROY: u32 = WM_APP + 3;
 const KEYS: [(i32, VIRTUAL_KEY); 8] = [
     (1, VK_NEXT),
     (2, VK_PRIOR),
@@ -28,14 +30,19 @@ unsafe extern "system" fn on_event(
     obj: i32,
     child: i32,
     _: u32,
-    _: u32,
+    time: u32,
 ) {
     if obj == 0 && child == 0 && !h.is_invalid() {
+        let (message, value) = if event == EVENT_OBJECT_DESTROY {
+            (DESTROY, time)
+        } else {
+            (EVENT, event)
+        };
         unsafe {
             let _ = PostThreadMessageW(
                 GetCurrentThreadId(),
-                EVENT,
-                WPARAM(event as _),
+                message,
+                WPARAM(value as _),
                 LPARAM(h.0 as _),
             );
         }
@@ -68,6 +75,7 @@ impl Drop for Hook {
 
 struct Tab {
     guest: Guest,
+    attached_at: u32,
     hooks: Rc<[Hook; 3]>,
     bounds: Cell<Option<RECT>>,
 }
@@ -79,12 +87,27 @@ struct Host {
     splitting: Option<Axis>,
     picker: Option<Vec<Item>>,
     settings: bool,
+    shortcuts: bool,
     keys: (bool, bool),
     drag: Option<(usize, usize)>,
 }
 
 impl Host {
-    fn send(&self, error: Option<&str>) {
+    fn new(shell: HWND, shortcuts: bool) -> Self {
+        Self {
+            shell,
+            tabs: Vec::new(),
+            layout: Layout::default(),
+            splitting: None,
+            picker: None,
+            settings: false,
+            shortcuts,
+            keys: (false, false),
+            drag: None,
+        }
+    }
+
+    fn send(&self, output: &mut impl Write, error: Option<&str>) -> io::Result<()> {
         let view = View {
             tabs: self.tabs.iter().map(|t| t.guest.item.clone()).collect(),
             layout: self.layout.clone(),
@@ -93,9 +116,8 @@ impl Host {
             settings: self.settings,
             error: error.map(str::to_owned),
         };
-        if let Ok(line) = serde_json::to_string(&view) {
-            let _ = writeln!(std::io::stdout().lock(), "{line}");
-        }
+        let line = serde_json::to_string(&view)?;
+        writeln!(output, "{line}")
     }
 
     fn index(&self, id: usize) -> Option<usize> {
@@ -172,12 +194,41 @@ impl Host {
     }
 
     fn remove(&mut self, i: usize) {
-        self.layout.remove(self.tabs[i].guest.item.id);
+        let id = self.tabs[i].guest.item.id;
+        if self.drag.is_some_and(|(_, source)| source == id) {
+            self.stop_drag();
+        }
+        self.layout.remove(id);
         self.tabs.remove(i);
-        self.sync(false, false);
+    }
+
+    fn discard_closed(&mut self) {
+        let previous = self.tabs.len();
+        for i in (0..previous).rev() {
+            if !self.tabs[i].guest.valid() {
+                self.tabs[i].guest.item.pid = 0;
+                self.remove(i);
+            }
+        }
+        if self.tabs.len() != previous {
+            self.sync(false, false);
+        }
     }
 
     fn command(&mut self, cmd: Request) -> Result<(), &'static str> {
+        // A tab command may arrive before the out-of-context destroy event.
+        if matches!(
+            cmd,
+            Request::Attach(..)
+                | Request::Detach(_)
+                | Request::Select(_)
+                | Request::Step(_)
+                | Request::StepIn(..)
+                | Request::Dock(..)
+                | Request::Split(_)
+        ) {
+            self.discard_closed();
+        }
         match cmd {
             Request::Split(axis) => {
                 let pane = self.layout.pane(self.layout.focused).unwrap();
@@ -215,6 +266,7 @@ impl Host {
                 self.sync(true, true);
             }
             Request::Attach(id, process, mode) => {
+                let attached_at = unsafe { GetMessageTime() as u32 };
                 let item = candidate(hwnd(id), self.shell)
                     .filter(|v| v.pid == process)
                     .ok_or("Window unavailable. Refresh the list.")?;
@@ -245,6 +297,7 @@ impl Host {
                 }
                 self.tabs.push(Tab {
                     guest,
+                    attached_at,
                     hooks,
                     bounds: Cell::new(None),
                 });
@@ -258,6 +311,7 @@ impl Host {
             Request::Detach(id) => {
                 if let Some(i) = self.index(id) {
                     self.remove(i);
+                    self.sync(false, false);
                 }
             }
             Request::Select(id) => {
@@ -266,8 +320,11 @@ impl Host {
                 }
             }
             Request::Drag(id) => {
-                if self.drag.is_none() && self.index(id).is_some() {
-                    let timer = unsafe { SetTimer(None, 0, 32, None) };
+                if self.shortcuts && self.index(id).is_some() {
+                    let timer = self
+                        .drag
+                        .map(|(timer, _)| timer)
+                        .unwrap_or_else(|| unsafe { SetTimer(None, 0, 32, None) });
                     if timer != 0 {
                         self.drag = Some((timer, id));
                         self.hide_all();
@@ -334,15 +391,17 @@ impl Host {
         }
     }
 
-    fn drag_end(&mut self, timer: usize) -> Option<Request> {
-        let (token, id) = self.drag?;
+    fn drag_end(&mut self, timer: usize, output: &mut impl Write) -> io::Result<Option<Request>> {
+        let Some((token, id)) = self.drag else {
+            return Ok(None);
+        };
         if timer != token {
-            return None;
+            return Ok(None);
         }
         unsafe {
             let cancel = GetAsyncKeyState(VK_ESCAPE.0 as _) < 0;
             if !cancel && GetAsyncKeyState(VK_LBUTTON.0 as _) < 0 {
-                return None;
+                return Ok(None);
             }
             self.stop_drag();
             let mut p = POINT::default();
@@ -356,12 +415,12 @@ impl Host {
                     || p.y < bounds.top
                     || p.y >= bounds.bottom)
             {
-                return Some(Request::Detach(id));
+                return Ok(Some(Request::Detach(id)));
             }
         }
         self.sync(true, false);
-        self.send(None);
-        None
+        self.send(output, None)?;
+        Ok(None)
     }
 
     fn foreground(&mut self, track_focus: bool) {
@@ -370,8 +429,8 @@ impl Host {
             let guest = self
                 .tabs
                 .iter()
-                .find(|t| t.bounds.get().is_some() && t.guest.surface == front);
-            let inside = front == self.shell || guest.is_some();
+                .find(|t| t.bounds.get().is_some() && t.guest.surface == front && t.guest.valid());
+            let inside = self.shortcuts && (front == self.shell || guest.is_some());
             let keys = (
                 inside,
                 inside && self.layout.divided() && self.picker.is_none() && !self.settings,
@@ -411,7 +470,9 @@ impl Host {
                 for h in self
                     .tabs
                     .iter()
-                    .filter(|t| t.bounds.get().is_some() && t.guest.surface != front)
+                    .filter(|t| {
+                        t.bounds.get().is_some() && t.guest.surface != front && t.guest.valid()
+                    })
                     .map(|t| t.guest.surface)
                     .chain([self.shell])
                 {
@@ -430,16 +491,34 @@ impl Host {
                 }
                 if track_focus && self.layout.current() != Some(tab.guest.item.id) {
                     self.layout.select(tab.guest.item.id);
-                    self.send(None);
                 }
             }
         }
     }
 
-    fn event(&mut self, event: u32, h: HWND) {
+    fn destroyed(&mut self, h: HWND, time: u32, output: &mut impl Write) -> io::Result<()> {
+        let Some(i) = self.index(h.0 as _) else {
+            return Ok(());
+        };
+        let tab = &mut self.tabs[i];
+        // A destroy notification can precede HWND invalidation. Only ignore
+        // an older event for a still-owned replacement. Both clocks wrap at 32 bits.
+        if (time.wrapping_sub(tab.attached_at) as i32) < 0 && tab.guest.valid() {
+            return Ok(());
+        }
+        tab.guest.item.pid = 0;
+        self.discard_closed();
+        self.send(output, None)
+    }
+
+    fn event(&mut self, event: u32, h: HWND, output: &mut impl Write) -> io::Result<()> {
         if event == EVENT_SYSTEM_FOREGROUND {
+            let before = self.layout.current();
             self.foreground(true);
-            return;
+            if self.layout.current() != before {
+                self.send(output, None)?;
+            }
+            return Ok(());
         }
         if h == self.shell {
             match event {
@@ -451,9 +530,9 @@ impl Host {
                 }
                 _ => {}
             }
-            return;
+            return Ok(());
         }
-        if event == EVENT_SYSTEM_MOVESIZEEND {
+        if self.shortcuts && event == EVENT_SYSTEM_MOVESIZEEND {
             unsafe {
                 let mut p = POINT::default();
                 if GetAsyncKeyState(VK_CONTROL.0 as _) < 0
@@ -462,55 +541,61 @@ impl Host {
                     && p.x >= rect.left
                     && p.x < rect.right
                     && p.y < rect.top
-                    && p.y >= rect.top - BAR * GetDpiForWindow(self.shell) as i32 / 96
+                    && p.y >= rect.top - bar_height(GetDpiForWindow(self.shell))
                     && let Some(item) = candidate(h, self.shell)
                 {
                     let result = self.command(Request::Attach(item.id, item.pid, Mode::Auto));
-                    self.send(result.err());
+                    self.send(output, result.err())?;
                 }
             }
-            return;
+            return Ok(());
         }
         let Some(i) = self.index(h.0 as _) else {
-            return;
+            return Ok(());
         };
         let tab = &mut self.tabs[i];
         let guest = &mut tab.guest;
-        if event == EVENT_OBJECT_DESTROY || !guest.valid() {
-            guest.item.pid = 0;
-            self.remove(i);
-            self.send(None);
+        if !guest.valid() {
+            self.discard_closed();
+            self.send(output, None)?;
         } else if event == EVENT_OBJECT_NAMECHANGE {
             let text = title(h);
             if !text.is_empty() && guest.item.title != text {
                 guest.item.title = text;
                 if self.picker.is_none() {
-                    self.send(None);
+                    self.send(output, None)?;
                 }
             }
         } else if event == EVENT_OBJECT_SHOW && tab.bounds.get().is_none() {
             guest.hide();
         }
+        Ok(())
     }
 }
 
-pub fn run(shell: HWND) {
+fn read_input(input: impl BufRead, tx: mpsc::Sender<Request>, mut notify: impl FnMut(u32)) {
+    for line in input.lines().map_while(Result::ok) {
+        if let Ok(cmd) = serde_json::from_str::<Request>(&line) {
+            if tx.send(cmd).is_err() {
+                return;
+            }
+            notify(INPUT);
+        }
+    }
+    notify(WM_QUIT);
+}
+
+pub fn run(shell: HWND, shortcuts: bool) {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let thread = GetCurrentThreadId();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                if let Ok(cmd) = serde_json::from_str::<Request>(&line) {
-                    if tx.send(cmd).is_err() {
-                        return;
-                    }
-                    let _ = PostThreadMessageW(thread, INPUT, WPARAM(0), LPARAM(0));
-                }
-            }
-            let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
+            read_input(io::stdin().lock(), tx, |message| {
+                let _ = PostThreadMessageW(thread, message, WPARAM(0), LPARAM(0));
+            });
         });
         let owner = pid(shell);
         if owner == 0 {
@@ -518,24 +603,27 @@ pub fn run(shell: HWND) {
         }
         let _hooks = [
             Hook::new(EVENT_SYSTEM_FOREGROUND, 0),
-            Hook::new(EVENT_SYSTEM_MOVESIZEEND, 0),
             Hook::new(EVENT_OBJECT_LOCATIONCHANGE, owner),
             Hook::new(EVENT_SYSTEM_MINIMIZESTART, owner),
             Hook::new(EVENT_SYSTEM_MINIMIZEEND, owner),
             Hook::new(EVENT_OBJECT_DESTROY, owner),
         ];
-        let mut host = Host {
-            shell,
-            tabs: Vec::new(),
-            layout: Layout::default(),
-            splitting: None,
-            picker: None,
-            settings: false,
-            keys: (false, false),
-            drag: None,
-        };
+        let _drop_hook = shortcuts.then(|| Hook::new(EVENT_SYSTEM_MOVESIZEEND, 0));
+        let _ = serve(shell, shortcuts, rx, io::stdout().lock());
+    }
+}
+
+fn serve(
+    shell: HWND,
+    shortcuts: bool,
+    rx: mpsc::Receiver<Request>,
+    mut output: impl Write,
+) -> io::Result<()> {
+    unsafe {
+        let mut msg = MSG::default();
+        let mut host = Host::new(shell, shortcuts);
         host.foreground(false);
-        host.send(None);
+        host.send(&mut output, None)?;
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if !msg.hwnd.is_invalid() {
                 let _ = TranslateMessage(&msg);
@@ -544,8 +632,8 @@ pub fn run(shell: HWND) {
             }
             let cmd = match msg.message {
                 INPUT => rx.try_recv().ok(),
-                WM_TIMER => host.drag_end(msg.wParam.0),
-                WM_HOTKEY => match msg.wParam.0 {
+                WM_TIMER => host.drag_end(msg.wParam.0, &mut output)?,
+                WM_HOTKEY if shortcuts => match msg.wParam.0 {
                     1 => Some(Request::Step(1)),
                     2 => Some(Request::Step(-1)),
                     3 => Some(Request::Pick),
@@ -560,13 +648,16 @@ pub fn run(shell: HWND) {
                     6 if host.picker.is_none() && !host.settings => Some(Request::Flatten),
                     _ => None,
                 },
-                EVENT => {
+                DESTROY => {
                     let h = hwnd(msg.lParam.0 as _);
-                    let event = msg.wParam.0 as u32;
-                    if h == shell && event == EVENT_OBJECT_DESTROY {
+                    if h == shell {
                         break;
                     }
-                    host.event(event, h);
+                    host.destroyed(h, msg.wParam.0 as u32, &mut output)?;
+                    None
+                }
+                EVENT => {
+                    host.event(msg.wParam.0 as u32, hwnd(msg.lParam.0 as _), &mut output)?;
                     None
                 }
                 _ => None,
@@ -578,9 +669,10 @@ pub fn run(shell: HWND) {
                 let silent = matches!(cmd, Request::Resize(_, _, false) | Request::Drag(_));
                 let result = host.command(cmd);
                 if !silent || result.is_err() {
-                    host.send(result.err());
+                    host.send(&mut output, result.err())?;
                 }
             }
         }
+        Ok(())
     }
 }

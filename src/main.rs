@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod bridge;
+mod desktop;
 mod host;
 mod language;
 mod native;
@@ -12,7 +13,11 @@ fn main() {
     match args.next().as_deref() {
         Some("--host") => {
             if let Some(id) = args.next().and_then(|s| s.parse().ok()) {
-                host::run(native::hwnd(id));
+                let isolated = std::env::var_os(desktop::TEST_DESKTOP);
+                if let Some(name) = &isolated {
+                    desktop::enter(&name.to_string_lossy()).expect("private test desktop");
+                }
+                host::run(native::hwnd(id), isolated.is_none());
             }
         }
         Some("--apply") => {

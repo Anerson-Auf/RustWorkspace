@@ -63,6 +63,25 @@ struct Shell {
     status: String,
 }
 
+fn tab_to_reveal(previous: Option<&Pane>, pane: &Pane) -> Option<usize> {
+    if previous == Some(pane) {
+        return None;
+    }
+    let active = pane.selected?;
+    pane.ids.iter().position(|id| *id == active)
+}
+
+fn matching_windows<'a>(view: &'a View, query: &str) -> Vec<&'a Item> {
+    let q = query.to_lowercase();
+    view.picker
+        .iter()
+        .flatten()
+        .filter(|v| {
+            q.is_empty() || v.title.to_lowercase().contains(&q) || v.app.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 fn row() -> Div {
     div().flex().flex_row().items_center()
 }
@@ -228,9 +247,7 @@ impl Shell {
         self.tabs.retain(|id, _| view.layout.pane(*id).is_some());
         for (pane, _) in view.layout.geometry(Frame::default()).panes {
             let scroll = self.tabs.entry(pane.id).or_default();
-            if self.view.layout.pane(pane.id) != Some(pane)
-                && let Some(i) = pane.ids.iter().position(|v| Some(*v) == pane.selected)
-            {
+            if let Some(i) = tab_to_reveal(self.view.layout.pane(pane.id), pane) {
                 scroll.scroll_to_item(i);
             }
         }
@@ -245,17 +262,7 @@ impl Shell {
     }
 
     fn filtered(&self) -> Vec<&Item> {
-        let q = self.query.to_lowercase();
-        self.view
-            .picker
-            .iter()
-            .flatten()
-            .filter(|v| {
-                q.is_empty()
-                    || v.title.to_lowercase().contains(&q)
-                    || v.app.to_lowercase().contains(&q)
-            })
-            .collect()
+        matching_windows(&self.view, &self.query)
     }
 
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
@@ -1142,4 +1149,47 @@ pub fn run() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, Mode, Pane, View, matching_windows, tab_to_reveal};
+
+    #[test]
+    fn reveal_selected_tab_when_its_index_changes() {
+        let previous = Pane {
+            id: 0,
+            ids: vec![1, 2, 3],
+            selected: Some(2),
+        };
+        let mut next = previous.clone();
+        assert_eq!(tab_to_reveal(Some(&previous), &next), None);
+        next.ids.swap(1, 2);
+        assert_eq!(tab_to_reveal(Some(&previous), &next), Some(2));
+        next.selected = Some(3);
+        assert_eq!(tab_to_reveal(Some(&previous), &next), Some(1));
+        next.selected = None;
+        assert_eq!(tab_to_reveal(Some(&previous), &next), None);
+    }
+
+    #[test]
+    fn picker_filters_by_title_or_app_without_changing_identity() {
+        let item = |id| Item {
+            id,
+            pid: 10,
+            title: format!("Заметки {id}"),
+            app: "Editor".into(),
+            mode: Mode::Auto,
+        };
+        let mut view = View {
+            picker: Some(vec![item(1), item(2)]),
+            ..View::default()
+        };
+        assert_eq!(matching_windows(&view, "EDITOR").len(), 2);
+        let matches = matching_windows(&view, "замЕТки 2");
+        assert_eq!((matches[0].id, matches[0].pid), (2, 10));
+        assert!(matching_windows(&view, "unknown").is_empty());
+        view.picker = None;
+        assert!(matching_windows(&view, "").is_empty());
+    }
 }

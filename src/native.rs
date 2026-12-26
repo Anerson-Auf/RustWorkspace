@@ -155,6 +155,10 @@ pub fn list(shell: HWND) -> Vec<Item> {
     scan.items
 }
 
+pub fn bar_height(dpi: u32) -> i32 {
+    (BAR * dpi as i32 + 48) / 96
+}
+
 pub fn area(shell: HWND) -> Option<RECT> {
     unsafe {
         let mut origin = POINT::default();
@@ -166,7 +170,7 @@ pub fn area(shell: HWND) -> Option<RECT> {
             return None;
         }
         GetClientRect(shell, &mut rect).ok()?;
-        let inset = (BAR * GetDpiForWindow(shell) as i32 + 48) / 96;
+        let inset = bar_height(GetDpiForWindow(shell));
         Some(RECT {
             left: origin.x,
             top: origin.y + inset,
@@ -355,6 +359,9 @@ impl Guest {
     }
 
     pub fn focus(&self) {
+        if !self.valid() {
+            return;
+        }
         unsafe {
             let h = hwnd(self.item.id);
             let _ = SetForegroundWindow(self.surface);
