@@ -72,10 +72,13 @@ Use Rust for x64 MSVC, Visual Studio C++ Build Tools and the Windows SDK. GPUI c
 ```powershell
 cargo build --locked --release -p rustworkspace --bin rustworkspace -j 2
 cargo test --locked --release -p rustworkspace --bin rustworkspace -j 2
-cargo test --locked --release -p rustworkspace --test hosting -j 2 native_round_trip -- --ignored
+cargo test --locked -p rustworkspace --test tabs -j 2
+cargo test --locked -p rustworkspace --test hosting -j 2 -- --ignored --exact native_round_trip
 ```
 
-The last test opens temporary Win32 windows on an interactive desktop. It covers both modes, switching tabs, splitting and resizing panes, minimizing and restoring windows when the shell disconnects. Replace `native_round_trip` with `preview` for a UI preview using synthetic window titles.
+The `tabs` test uses simulated windows and pipe messages. It covers adding, switching, reordering and detaching tabs, including restoration after group closure or a broken pipe.
+
+`native_round_trip` creates three temporary Win32 windows and a shell on a private desktop. It checks that the desktop is not receiving input and disables group shortcuts. It exercises both hosting modes, pane resizing, switching, minimizing and disconnect recovery. The separate `preview` test opens a visible UI on the current desktop.
 
 </details>
 

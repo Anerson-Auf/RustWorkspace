@@ -1,5 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -8,19 +9,26 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
+        System::{StationsAndDesktops::*, Threading::CREATE_NO_WINDOW},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, w},
 };
+#[path = "../src/desktop.rs"]
+mod desktop;
 #[path = "../src/protocol.rs"]
 #[allow(dead_code)]
 mod protocol;
 use protocol::{layout::*, *};
 
-fn window(name: &str) -> usize {
+fn window_on(name: &str, private: Option<&str>) -> usize {
     let (tx, rx) = mpsc::channel();
     let name = HSTRING::from(name);
+    let private = private.map(str::to_owned);
     thread::spawn(move || unsafe {
+        if let Some(desk) = private {
+            desktop::enter(&desk).unwrap();
+        }
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -55,9 +63,10 @@ fn fixture() {
         return;
     };
     let prefix = prefix.to_string_lossy();
-    let _a = window(&format!("{prefix} alpha"));
-    let _c = window(&format!("{prefix} gamma"));
-    let _b = window(&format!("{prefix} beta"));
+    let desk = std::env::var(desktop::TEST_DESKTOP).unwrap();
+    let _a = window_on(&format!("{prefix} alpha"), Some(&desk));
+    let _c = window_on(&format!("{prefix} gamma"), Some(&desk));
+    let _b = window_on(&format!("{prefix} beta"), Some(&desk));
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
@@ -77,9 +86,12 @@ struct Manager {
     views: mpsc::Receiver<View>,
 }
 impl Manager {
-    fn start(shell: usize) -> Self {
+    fn start(shell: usize, desk: &str, pid: u32) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rustworkspace"))
             .args(["--host", &shell.to_string()])
+            .env(desktop::TEST_DESKTOP, desk)
+            .env("RUSTWORKSPACE_PICKER_PID", pid.to_string())
+            .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -127,18 +139,42 @@ impl Drop for Manager {
 }
 
 #[test]
-#[ignore = "creates temporary native windows, needs an interactive Windows desktop"]
+#[ignore = "creates native windows on a private non-input desktop"]
 fn native_round_trip() {
+    let desk = format!(
+        "{}{}-{}",
+        desktop::PREFIX,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let handle = unsafe {
+        CreateDesktopW(
+            &HSTRING::from(&desk),
+            windows::core::PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            desktop::ACCESS,
+            None,
+        )
+        .unwrap()
+    };
+    desktop::enter(&desk).unwrap();
+    println!("Verified private non-input desktop {desk}");
     let prefix = format!("RW test {}", std::process::id());
     let mut guest = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "fixture", "--ignored"])
         .env("RW_FIXTURE", &prefix)
+        .env(desktop::TEST_DESKTOP, &desk)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
     let pid = guest.id();
-    let shell = window("Host fixture");
-    let mut manager = Manager::start(shell);
+    let shell = window_on("Host fixture", Some(&desk));
+    let mut manager = Manager::start(shell, &desk, pid);
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let find = |s: &str| FindWindowW(None, &HSTRING::from(format!("{prefix} {s}")));
@@ -165,6 +201,8 @@ fn native_round_trip() {
         let initial = [snapshot(a), snapshot(b)];
         let initial_c = snapshot(c);
         let rows = manager.send(Request::Pick).picker.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|item| item.pid == pid));
         assert!(rows.iter().any(|item| item.id == id));
         let managed = manager.send(Request::Attach(id, pid, Mode::Auto));
         assert_eq!(managed.tabs[0].mode, Mode::Managed);
@@ -182,17 +220,37 @@ fn native_round_trip() {
         wait_for(|| visible(a) && !visible(b));
         let before = rect(a);
         let host = HWND(shell as _);
+        // Pane minimums are in logical pixels. Keep the requested content size
+        // independent of both display scaling and the native window frame.
+        let dpi = GetDpiForWindow(host) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let mut client = RECT::default();
+        GetClientRect(host, &mut client).unwrap();
+        let outer = rect(host);
+        let width = px(600) + outer.right - outer.left - client.right;
+        let height = px(390) + px(BAR) + outer.bottom - outer.top - client.bottom;
+        let left = before.left + 240 - outer.left;
+        let top = before.top + 200 - outer.top;
+        println!("Testing 600 x 390 logical pixels at {dpi} DPI");
         SetWindowPos(
             host,
             None,
             240,
             200,
-            600,
-            390,
+            width,
+            height,
             SWP_NOACTIVATE | SWP_NOZORDER,
         )
         .unwrap();
-        wait_for(|| rect(a).left == before.left + 190 && rect(a).right == before.right + 390);
+        wait_for(|| {
+            rect(a)
+                == RECT {
+                    left,
+                    top,
+                    right: left + px(600),
+                    bottom: top + px(390),
+                }
+        });
         let _ = ShowWindowAsync(host, SW_MINIMIZE);
         wait_for(|| !visible(a));
         let _ = ShowWindowAsync(host, SW_RESTORE);
@@ -222,11 +280,17 @@ fn native_round_trip() {
         let divider = geometry.bars[0].id;
         wait_for(|| visible(a) && visible(b) && rect(b).right < rect(a).left);
         let half = rect(a).left;
+        let left_half = rect(b).right;
         manager.send(Request::Resize(divider, 6500, true));
-        wait_for(|| rect(a).left > half + 10 && rect(b).right < rect(a).left);
+        wait_for(|| {
+            rect(a).left > half + 10
+                && rect(b).right > left_half + 10
+                && rect(b).right < rect(a).left
+        });
         let wider = rect(a).left;
+        let wider_left = rect(b).right;
         manager.send(Request::Nudge(true));
-        wait_for(|| rect(a).left < wider);
+        wait_for(|| rect(a).left < wider && rect(b).right < wider_left);
         let right = rect(a);
         let left = rect(b);
         let picker = manager.send(Request::Split(Axis::Rows));
@@ -240,8 +304,16 @@ fn native_round_trip() {
                 && rect(a).bottom < rect(c).top
                 && rect(b) == left
         });
+        let old_bottom = rect(a).bottom;
+        let old_top = rect(c).top;
         manager.send(Request::Resize(inner, 4000, true));
-        wait_for(|| rect(b) == left && rect(a).bottom < rect(c).top && rect(a).left == right.left);
+        wait_for(|| {
+            rect(b) == left
+                && rect(a).bottom < old_bottom
+                && rect(c).top < old_top
+                && rect(a).bottom < rect(c).top
+                && rect(a).left == right.left
+        });
         let group = nested.layout.owner(id).unwrap().id;
         manager.send(Request::Dock(third, group, DropAt::Center));
         wait_for(|| !visible(a) && visible(c) && visible(b) && rect(c) == right);
@@ -268,7 +340,7 @@ fn native_round_trip() {
         wait_for(|| visible(a) && visible(b) && rect(a).right < rect(b).left);
         drop(manager);
         wait_for(|| [snapshot(a), snapshot(b)] == initial);
-        let mut manager = Manager::start(shell);
+        let mut manager = Manager::start(shell, &desk, pid);
         manager.send(Request::Attach(id, pid, Mode::Managed));
         PostMessageW(Some(a), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
         assert!(manager.recv().tabs.is_empty());
@@ -278,7 +350,8 @@ fn native_round_trip() {
         assert_eq!(snapshot(b), initial[1]);
     }
     drop(guest.stdin.take());
-    guest.wait().unwrap();
+    assert!(guest.wait().unwrap().success());
+    unsafe { CloseDesktop(handle).unwrap() };
 }
 
 #[test]
@@ -286,6 +359,7 @@ fn native_round_trip() {
 fn preview() {
     let profile = std::env::temp_dir().join(format!("rw-preview-{}", std::process::id()));
     std::fs::create_dir(&profile).unwrap();
+    let window = |name: &str| window_on(name, None);
     window("Сборка · RustWorkspace");
     window("План на неделю — заметки");
     window(&"Терминал · Длинный заголовок ".repeat(12));
