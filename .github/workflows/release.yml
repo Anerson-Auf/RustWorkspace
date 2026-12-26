@@ -18,14 +18,15 @@ jobs:
         run: |
           set -eu
           test "v$(sed -n 's/^version = "\([0-9.]*\)"/\1/p' Cargo.toml)" = "$GITHUB_REF_NAME"
-          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -D dist -p 'RustWorkspace.exe*'
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -D dist -p 'RustWorkspace*.exe*'
           node --input-type=module <<'JS'
           import { readFileSync as read } from 'node:fs'
           import { createHash, verify } from 'node:crypto'
-          const binary = read('dist/RustWorkspace.exe')
-          const digest = createHash('sha256').update(binary).digest()
-          const header = Buffer.from('RustWorkspace/' + process.env.GITHUB_REF_NAME + '\n')
           const key = { key: read('assets/update.der'), format: 'der', type: 'pkcs1' }
-          if (!verify('sha256', Buffer.concat([header, digest]), key, read('dist/RustWorkspace.exe.sig'))) throw Error('Bad signature')
-          console.log(process.env.GITHUB_SHA, digest.toString('hex'))
+          for (const [file, purpose] of [['RustWorkspace.exe','RustWorkspace'],['RustWorkspace-setup.exe','RustWorkspace/setup']]) {
+            const digest = createHash('sha256').update(read('dist/' + file)).digest()
+            const header = Buffer.from(purpose + '/' + process.env.GITHUB_REF_NAME + '\n')
+            if (!verify('sha256', Buffer.concat([header, digest]), key, read('dist/' + file + '.sig'))) throw Error('Bad signature for ' + file)
+            console.log(process.env.GITHUB_SHA, file, digest.toString('hex'))
+          }
           JS
