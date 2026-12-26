@@ -1,0 +1,31 @@
+name: Verify Windows release
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the release tag and update signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "v$(sed -n 's/^version = "\([0-9.]*\)"/\1/p' Cargo.toml)" = "$GITHUB_REF_NAME"
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -D dist -p 'RustWorkspace.exe*'
+          node --input-type=module <<'JS'
+          import { readFileSync as read } from 'node:fs'
+          import { createHash, verify } from 'node:crypto'
+          const binary = read('dist/RustWorkspace.exe')
+          const digest = createHash('sha256').update(binary).digest()
+          const header = Buffer.from('RustWorkspace/' + process.env.GITHUB_REF_NAME + '\n')
+          const key = { key: read('assets/update.der'), format: 'der', type: 'pkcs1' }
+          if (!verify('sha256', Buffer.concat([header, digest]), key, read('dist/RustWorkspace.exe.sig'))) throw Error('Bad signature')
+          console.log(process.env.GITHUB_SHA, digest.toString('hex'))
+          JS
