@@ -1,3 +1,6 @@
+#[path = "layout.rs"]
+pub mod layout;
+use layout::{Axis, DropAt, Layout};
 use serde::{Deserialize, Serialize};
 
 pub const BAR: i32 = 42;
@@ -31,12 +34,20 @@ pub struct Item {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Pick,
+    PickIn(usize),
+    Split(Axis),
+    Merge(usize),
+    Flatten,
+    Nudge(bool),
+    Dock(usize, usize, DropAt),
+    Resize(usize, u16, bool),
     Settings,
     Cancel,
     Attach(usize, u32, Mode),
     Select(usize),
-    Move(usize, usize),
+    StepIn(usize, i32),
     Drag(usize),
+    CancelDrag,
     Step(i32),
     Detach(usize),
     Exit,
@@ -46,7 +57,8 @@ pub enum Request {
 pub struct View {
     pub settings: bool,
     pub tabs: Vec<Item>,
-    pub active: Option<usize>,
+    pub layout: Layout,
+    pub splitting: Option<Axis>,
     pub picker: Option<Vec<Item>>,
     pub error: Option<String>,
 }

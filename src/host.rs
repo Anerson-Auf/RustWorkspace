@@ -1,5 +1,7 @@
+use crate::protocol::layout::*;
 use crate::{native::*, protocol::*};
 use std::io::{BufRead, Write};
+use std::{cell::Cell, rc::Rc};
 use windows::Win32::{
     Foundation::*,
     System::Threading::GetCurrentThreadId,
@@ -8,7 +10,16 @@ use windows::Win32::{
 
 const EVENT: u32 = WM_APP + 1;
 const INPUT: u32 = WM_APP + 2;
-const KEYS: [(i32, VIRTUAL_KEY); 3] = [(1, VK_NEXT), (2, VK_PRIOR), (3, VK_O)];
+const KEYS: [(i32, VIRTUAL_KEY); 8] = [
+    (1, VK_NEXT),
+    (2, VK_PRIOR),
+    (3, VK_O),
+    (4, VK_RIGHT),
+    (5, VK_DOWN),
+    (6, VK_M),
+    (7, VK_OEM_PLUS),
+    (8, VK_OEM_MINUS),
+];
 
 unsafe extern "system" fn on_event(
     _: HWINEVENTHOOK,
@@ -57,16 +68,18 @@ impl Drop for Hook {
 
 struct Tab {
     guest: Guest,
-    _hooks: [Hook; 3],
+    hooks: Rc<[Hook; 3]>,
+    bounds: Cell<Option<RECT>>,
 }
 
 struct Host {
     shell: HWND,
     tabs: Vec<Tab>,
-    active: Option<usize>,
+    layout: Layout,
+    splitting: Option<Axis>,
     picker: Option<Vec<Item>>,
     settings: bool,
-    keys: bool,
+    keys: (bool, bool),
     drag: Option<(usize, usize)>,
 }
 
@@ -74,7 +87,8 @@ impl Host {
     fn send(&self, error: Option<&str>) {
         let view = View {
             tabs: self.tabs.iter().map(|t| t.guest.item.clone()).collect(),
-            active: self.active,
+            layout: self.layout.clone(),
+            splitting: self.splitting,
             picker: self.picker.clone(),
             settings: self.settings,
             error: error.map(str::to_owned),
@@ -88,51 +102,105 @@ impl Host {
         self.tabs.iter().position(|t| t.guest.item.id == id)
     }
 
-    fn current(&self) -> Option<&Guest> {
-        self.active
-            .and_then(|id| self.index(id))
-            .map(|i| &self.tabs[i].guest)
+    fn hide_all(&self) {
+        for t in &self.tabs {
+            if t.bounds.take().is_some() {
+                t.guest.hide();
+            }
+        }
     }
 
     fn sync(&self, raise: bool, focus: bool) {
-        let Some(active) = self.current() else { return };
-        if let Some(bounds) = area(self.shell).filter(|_| !self.settings && self.picker.is_none()) {
-            active.position(bounds, raise);
-            if focus {
-                active.focus();
+        if self.tabs.is_empty() {
+            return;
+        }
+        let Some(rect) = area(self.shell)
+            .filter(|_| !self.settings && self.picker.is_none() && self.drag.is_none())
+        else {
+            self.hide_all();
+            return;
+        };
+        let scale = unsafe { GetDpiForWindow(self.shell) }.max(1) as f32 / 96.;
+        let geo = self.layout.geometry(Frame::new(
+            (rect.right - rect.left) as f32 / scale,
+            (rect.bottom - rect.top) as f32 / scale,
+        ));
+        let strip = if self.layout.divided() { STRIP } else { 0. };
+        let pos = |n: f32| (n * scale).round() as i32;
+        // Activate the destination before hiding the outgoing window. Hiding
+        // the foreground HWND first lets Windows activate an unrelated app.
+        let mut outgoing = Vec::new();
+        for t in &self.tabs {
+            let target = geo
+                .panes
+                .iter()
+                .find(|(p, _)| p.selected == Some(t.guest.item.id));
+            let Some((_, f)) = target.filter(|(_, f)| f.h > strip && f.w >= 1.) else {
+                if t.bounds.take().is_some() {
+                    outgoing.push(&t.guest);
+                }
+                continue;
+            };
+            let r = RECT {
+                left: rect.left + pos(f.x),
+                top: rect.top + pos(f.y + strip),
+                right: rect.left + pos(f.x + f.w),
+                bottom: rect.top + pos(f.y + f.h),
+            };
+            let old = t.bounds.replace(Some(r));
+            if raise || old != Some(r) {
+                t.guest.position(r, raise || old.is_none());
             }
-        } else {
-            active.hide();
+        }
+        if focus
+            && let Some(i) = self.layout.current().and_then(|id| self.index(id))
+            && self.tabs[i].bounds.get().is_some()
+        {
+            self.tabs[i].guest.focus();
+        }
+        for guest in outgoing {
+            guest.hide();
         }
     }
 
     fn select(&mut self, id: usize) {
-        if let Some(previous) = self.current()
-            && previous.item.id != id
-        {
-            previous.hide();
-        }
-        self.active = Some(id);
+        self.layout.select(id);
         self.settings = false;
         self.picker = None;
+        self.splitting = None;
         self.sync(true, true);
     }
 
     fn remove(&mut self, i: usize) {
-        let selected = self.active == Some(self.tabs[i].guest.item.id);
+        self.layout.remove(self.tabs[i].guest.item.id);
         self.tabs.remove(i);
-        if selected {
-            self.active = self
-                .tabs
-                .get(i.min(self.tabs.len().saturating_sub(1)))
-                .map(|t| t.guest.item.id);
-            self.sync(true, false);
-        }
+        self.sync(false, false);
     }
 
     fn command(&mut self, cmd: Request) -> Result<(), &'static str> {
         match cmd {
-            Request::Pick | Request::Settings => {
+            Request::Split(axis) => {
+                let pane = self.layout.pane(self.layout.focused).unwrap();
+                if pane.ids.len() > 1 {
+                    self.layout
+                        .dock(pane.selected.unwrap(), pane.id, DropAt::Edge(axis, false));
+                    self.sync(true, true);
+                } else if pane.selected.is_some() {
+                    self.splitting = Some(axis);
+                    return self.command(Request::Pick);
+                }
+            }
+            Request::Pick | Request::PickIn(_) | Request::Settings => {
+                if let Request::PickIn(pane) = cmd {
+                    if self.layout.pane(pane).is_none() {
+                        return Ok(());
+                    }
+                    self.layout.focused = pane;
+                    self.splitting = None;
+                }
+                if matches!(cmd, Request::Settings) {
+                    self.splitting = None;
+                }
                 self.settings = matches!(cmd, Request::Settings);
                 self.picker = (!self.settings).then(|| list(self.shell));
                 self.sync(false, false);
@@ -141,6 +209,7 @@ impl Host {
                 }
             }
             Request::Cancel => {
+                self.splitting = None;
                 self.settings = false;
                 self.picker = None;
                 self.sync(true, true);
@@ -156,19 +225,34 @@ impl Host {
                         Err(e)
                     }
                 })?;
-                let hooks = [
-                    EVENT_OBJECT_DESTROY,
-                    EVENT_OBJECT_NAMECHANGE,
-                    EVENT_OBJECT_SHOW,
-                ]
-                .map(|event| Hook::new(event, process));
+                let hooks = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.guest.item.pid == process)
+                    .map(|t| t.hooks.clone())
+                    .unwrap_or_else(|| {
+                        Rc::new(
+                            [
+                                EVENT_OBJECT_DESTROY,
+                                EVENT_OBJECT_NAMECHANGE,
+                                EVENT_OBJECT_SHOW,
+                            ]
+                            .map(|event| Hook::new(event, process)),
+                        )
+                    });
                 if hooks[0].0.is_invalid() {
                     return Err("Could not monitor this window.");
                 }
                 self.tabs.push(Tab {
                     guest,
-                    _hooks: hooks,
+                    hooks,
+                    bounds: Cell::new(None),
                 });
+                self.layout.insert(id);
+                if let Some(axis) = self.splitting.take() {
+                    self.layout
+                        .dock(id, self.layout.focused, DropAt::Edge(axis, false));
+                }
                 self.select(id);
             }
             Request::Detach(id) => {
@@ -186,26 +270,68 @@ impl Host {
                     let timer = unsafe { SetTimer(None, 0, 32, None) };
                     if timer != 0 {
                         self.drag = Some((timer, id));
+                        self.hide_all();
                     }
                 }
                 return Ok(());
             }
-            Request::Move(id, target) => {
-                if let (Some(i), Some(j)) = (self.index(id), self.index(target)) {
-                    let tab = self.tabs.remove(i);
-                    self.tabs.insert(j, tab);
+            Request::CancelDrag => {
+                self.stop_drag();
+                self.sync(true, false);
+            }
+            Request::Dock(id, pane, at) => {
+                self.stop_drag();
+                self.layout.dock(id, pane, at);
+                self.sync(true, true);
+            }
+            Request::Merge(pane) => {
+                self.layout.merge(pane);
+                self.sync(true, true);
+            }
+            Request::Flatten => {
+                self.layout.flatten();
+                self.sync(true, true);
+            }
+            Request::Nudge(grow) => {
+                if let Some(r) = area(self.shell) {
+                    let scale = unsafe { GetDpiForWindow(self.shell) }.max(1) as f32 / 96.;
+                    self.layout.nudge(
+                        Frame::new(
+                            (r.right - r.left) as f32 / scale,
+                            (r.bottom - r.top) as f32 / scale,
+                        ),
+                        grow,
+                    );
+                    self.sync(false, false);
                 }
             }
-            Request::Step(dir) => {
-                if let Some(index) = self.active.and_then(|id| self.index(id)) {
-                    let next = (index as i32 + dir.signum()).rem_euclid(self.tabs.len() as i32);
-                    self.select(self.tabs[next as usize].guest.item.id);
+            Request::Resize(id, ratio, _) => {
+                self.layout.resize(id, ratio);
+                self.sync(false, false);
+                return Ok(());
+            }
+            Request::Step(dir) | Request::StepIn(_, dir) => {
+                if let Request::StepIn(id, _) = cmd
+                    && self.layout.pane(id).is_some()
+                {
+                    self.layout.focused = id;
+                }
+                if let Some(id) = self.layout.next_tab(dir) {
+                    self.select(id);
                 }
             }
             Request::Exit => {}
         }
-        self.foreground();
+        self.foreground(false);
         Ok(())
+    }
+
+    fn stop_drag(&mut self) {
+        if let Some((token, _)) = self.drag.take() {
+            unsafe {
+                let _ = KillTimer(None, token);
+            }
+        }
     }
 
     fn drag_end(&mut self, timer: usize) -> Option<Request> {
@@ -218,11 +344,11 @@ impl Host {
             if !cancel && GetAsyncKeyState(VK_LBUTTON.0 as _) < 0 {
                 return None;
             }
-            let _ = KillTimer(None, token);
-            self.drag = None;
+            self.stop_drag();
             let mut p = POINT::default();
             let mut bounds = RECT::default();
             if !cancel
+                && self.index(id).is_some()
                 && GetCursorPos(&mut p).is_ok()
                 && GetWindowRect(self.shell, &mut bounds).is_ok()
                 && (p.x < bounds.left
@@ -233,21 +359,35 @@ impl Host {
                 return Some(Request::Detach(id));
             }
         }
+        self.sync(true, false);
+        self.send(None);
         None
     }
 
-    fn foreground(&mut self) {
+    fn foreground(&mut self, track_focus: bool) {
         unsafe {
             let front = GetForegroundWindow();
             let guest = self
-                .current()
-                .filter(|_| !self.settings && self.picker.is_none())
-                .map(|g| g.surface);
-            let inside = front == self.shell || guest == Some(front);
-            if inside != self.keys {
-                self.keys = inside;
+                .tabs
+                .iter()
+                .find(|t| t.bounds.get().is_some() && t.guest.surface == front);
+            let inside = front == self.shell || guest.is_some();
+            let keys = (
+                inside,
+                inside && self.layout.divided() && self.picker.is_none() && !self.settings,
+            );
+            if keys != self.keys {
+                let previous = std::mem::replace(&mut self.keys, keys);
                 for (id, key) in KEYS {
-                    if inside {
+                    let (enabled, was) = if id >= 6 {
+                        (keys.1, previous.1)
+                    } else {
+                        (keys.0, previous.0)
+                    };
+                    if enabled == was {
+                        continue;
+                    }
+                    if enabled {
                         let _ = RegisterHotKey(
                             None,
                             id,
@@ -260,37 +400,51 @@ impl Host {
                 }
             }
             if front == self.shell
-                && let Some(g) = guest
-                && !IsIconic(self.shell).as_bool()
-                && GetWindow(self.shell, GW_HWNDPREV).ok() != Some(g)
+                && self.tabs.iter().any(|t| t.bounds.get().is_some())
+                && GetWindow(front, GW_HWNDPREV)
+                    .ok()
+                    .is_none_or(|h| !self.tabs.iter().any(|t| t.guest.surface == h))
             {
                 self.sync(true, false);
-            } else if guest == Some(front) && GetWindow(front, GW_HWNDNEXT).ok() != Some(self.shell)
-            {
-                let _ = SetWindowPos(
-                    self.shell,
-                    Some(front),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
-                );
+            } else if let Some(tab) = guest {
+                let mut above = front;
+                for h in self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.bounds.get().is_some() && t.guest.surface != front)
+                    .map(|t| t.guest.surface)
+                    .chain([self.shell])
+                {
+                    if GetWindow(above, GW_HWNDNEXT).ok() != Some(h) {
+                        let _ = SetWindowPos(
+                            h,
+                            Some(above),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                    above = h;
+                }
+                if track_focus && self.layout.current() != Some(tab.guest.item.id) {
+                    self.layout.select(tab.guest.item.id);
+                    self.send(None);
+                }
             }
         }
     }
 
     fn event(&mut self, event: u32, h: HWND) {
         if event == EVENT_SYSTEM_FOREGROUND {
-            self.foreground();
+            self.foreground(true);
             return;
         }
         if h == self.shell {
             match event {
                 EVENT_SYSTEM_MINIMIZESTART => {
-                    if let Some(g) = self.current() {
-                        g.hide();
-                    }
+                    self.hide_all();
                 }
                 EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_LOCATIONCHANGE => {
                     self.sync(event == EVENT_SYSTEM_MINIMIZEEND, false)
@@ -320,7 +474,8 @@ impl Host {
         let Some(i) = self.index(h.0 as _) else {
             return;
         };
-        let guest = &mut self.tabs[i].guest;
+        let tab = &mut self.tabs[i];
+        let guest = &mut tab.guest;
         if event == EVENT_OBJECT_DESTROY || !guest.valid() {
             guest.item.pid = 0;
             self.remove(i);
@@ -333,9 +488,7 @@ impl Host {
                     self.send(None);
                 }
             }
-        } else if event == EVENT_OBJECT_SHOW
-            && (self.settings || self.picker.is_some() || self.active != Some(guest.item.id))
-        {
+        } else if event == EVENT_OBJECT_SHOW && tab.bounds.get().is_none() {
             guest.hide();
         }
     }
@@ -374,13 +527,14 @@ pub fn run(shell: HWND) {
         let mut host = Host {
             shell,
             tabs: Vec::new(),
-            active: None,
+            layout: Layout::default(),
+            splitting: None,
             picker: None,
             settings: false,
-            keys: false,
+            keys: (false, false),
             drag: None,
         };
-        host.foreground();
+        host.foreground(false);
         host.send(None);
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if !msg.hwnd.is_invalid() {
@@ -395,6 +549,15 @@ pub fn run(shell: HWND) {
                     1 => Some(Request::Step(1)),
                     2 => Some(Request::Step(-1)),
                     3 => Some(Request::Pick),
+                    4 if host.picker.is_none() && !host.settings => {
+                        Some(Request::Split(Axis::Columns))
+                    }
+                    5 if host.picker.is_none() && !host.settings => {
+                        Some(Request::Split(Axis::Rows))
+                    }
+                    7 => Some(Request::Nudge(true)),
+                    8 => Some(Request::Nudge(false)),
+                    6 if host.picker.is_none() && !host.settings => Some(Request::Flatten),
                     _ => None,
                 },
                 EVENT => {
@@ -412,8 +575,11 @@ pub fn run(shell: HWND) {
                 if matches!(cmd, Request::Exit) {
                     break;
                 }
+                let silent = matches!(cmd, Request::Resize(_, _, false) | Request::Drag(_));
                 let result = host.command(cmd);
-                host.send(result.err());
+                if !silent || result.is_err() {
+                    host.send(result.err());
+                }
             }
         }
     }

@@ -124,6 +124,21 @@ impl Language {
             "Choose an open window to create your first tab." => {
                 "Выберите открытое окно для первой вкладки"
             }
+            "Add window on the right" => "Добавить окно справа",
+            "Add window below" => "Добавить окно снизу",
+            "Split right · Ctrl+Alt+Right" => "Разделить вправо · Ctrl+Alt+→",
+            "Split down · Ctrl+Alt+Down" => "Разделить вниз · Ctrl+Alt+↓",
+            "Merge all panes · Ctrl+Alt+M" => "Объединить все панели · Ctrl+Alt+M",
+            "Merge with adjacent pane" => "Объединить с соседней панелью",
+            "Drag to resize · Double-click to balance" => {
+                "Потяните для изменения размера · Двойной щелчок делит поровну"
+            }
+            "Add window to pane" => "Добавить окно в панель",
+            "Left" => "Слева",
+            "Right" => "Справа",
+            "Above" => "Сверху",
+            "Below" => "Снизу",
+            "Move here" => "Перенести сюда",
             "Add window" => "Добавить окно",
             "Ctrl + Alt + O   ·   Or hold Ctrl and drag a window to the top bar" => {
                 "Ctrl + Alt + O   ·   Или перетащите окно с Ctrl на верхнюю панель"

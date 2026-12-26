@@ -1,3 +1,5 @@
+mod panes;
+use crate::protocol::layout::{Axis, Divider, DropAt, Frame, HALF, Pane, STRIP};
 use crate::{
     bridge::Bridge,
     language::Language,
@@ -5,12 +7,10 @@ use crate::{
     protocol::{BAR, Item, Mode, Request, View},
     update,
 };
-use gpui_kit::{
-    component::{Icon, Theme, ThemeMode, TitleBar, tooltip::Tooltip},
-    prelude::*,
-    *,
-};
+use gpui_kit::{prelude::*, *};
+use panes::Resizing;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::HashMap;
 
 gpui_kit::assets::icon_assets!(
     Icons,
@@ -18,6 +18,10 @@ gpui_kit::assets::icon_assets!(
         AppWindow,
         ArrowUpRight,
         Check,
+        Columns2,
+        Rows2,
+        Combine,
+        FoldHorizontal,
         Download,
         Layers,
         PanelsTopLeft,
@@ -50,7 +54,8 @@ struct Shell {
     focus: FocusHandle,
     cursor: usize,
     scroll: ScrollHandle,
-    tabs: ScrollHandle,
+    tabs: HashMap<usize, ScrollHandle>,
+    resizing: Option<Resizing>,
     query: String,
     ready: Option<update::Ready>,
     checking: bool,
@@ -64,10 +69,42 @@ fn row() -> Div {
 fn col() -> Div {
     div().flex().flex_col()
 }
-fn icon(name: &str, size: f32) -> Icon {
-    Icon::default()
-        .path(format!("icons/{name}.svg"))
-        .size(px(size))
+struct Hint(SharedString);
+impl Render for Hint {
+    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x41525b))
+            .bg(rgb(BAR_BG))
+            .text_color(rgb(TEXT))
+            .font_family("Segoe UI")
+            .text_size(px(13.))
+            .max_w(px(360.).min(w.viewport_size().width - px(24.)))
+            .max_h(px(115.))
+            .overflow_hidden()
+            .child(self.0.clone())
+    }
+}
+fn tooltip_view(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+    cx.new(|_| Hint(text.into())).into()
+}
+#[derive(gpui_kit::IntoElement)]
+struct Glyph(Svg);
+impl RenderOnce for Glyph {
+    fn render(self, w: &mut Window, _: &mut App) -> impl IntoElement {
+        self.0.text_color(w.text_style().color)
+    }
+}
+fn icon(name: &str, size: f32) -> Glyph {
+    Glyph(
+        svg()
+            .flex_shrink_0()
+            .path(format!("icons/{name}.svg"))
+            .size(px(size)),
+    )
 }
 fn tool(id: impl Into<ElementId>, name: &str, label: impl Into<String>) -> Stateful<Div> {
     let label = label.into();
@@ -84,7 +121,7 @@ fn tool(id: impl Into<ElementId>, name: &str, label: impl Into<String>) -> State
         .hover(|b| b.bg(rgb(LIFT)).text_color(rgb(TEXT)))
         .active(|b| b.bg(rgb(0x314149)))
         .child(icon(name, 16.))
-        .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+        .tooltip(move |_, cx| tooltip_view(label.clone(), cx))
 }
 
 #[derive(Clone)]
@@ -92,6 +129,7 @@ struct Drag {
     id: usize,
     title: String,
     index: usize,
+    pane: usize,
 }
 impl Render for Drag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -183,11 +221,18 @@ impl Shell {
         self.bridge.send(cmd);
     }
 
-    fn accept(&mut self, view: View, cx: &mut Cx) {
-        if (self.view.active != view.active || self.view.tabs.len() != view.tabs.len())
-            && let Some(i) = view.tabs.iter().position(|v| Some(v.id) == view.active)
-        {
-            self.tabs.scroll_to_item(i);
+    fn accept(&mut self, mut view: View, cx: &mut Cx) {
+        if let Some(r) = &self.resizing {
+            view.layout.resize(r.bar.id, r.ratio);
+        }
+        self.tabs.retain(|id, _| view.layout.pane(*id).is_some());
+        for (pane, _) in view.layout.geometry(Frame::default()).panes {
+            let scroll = self.tabs.entry(pane.id).or_default();
+            if self.view.layout.pane(pane.id) != Some(pane)
+                && let Some(i) = pane.ids.iter().position(|v| Some(*v) == pane.selected)
+            {
+                scroll.scroll_to_item(i);
+            }
         }
         if self.view.picker.is_none() || view.picker.is_none() {
             self.query.clear();
@@ -213,8 +258,17 @@ impl Shell {
             .collect()
     }
 
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Cx) {
+    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
         let key = &e.keystroke;
+        if key.key == "escape" && cx.stop_active_drag(w) {
+            self.send(Request::CancelDrag);
+            cx.notify();
+            return;
+        }
+        if key.key == "escape" && self.resizing.is_some() {
+            self.finish_resize(true, cx);
+            return;
+        }
         if key.modifiers.control && key.key == "," {
             self.send(if self.view.settings {
                 Request::Cancel
@@ -253,7 +307,7 @@ impl Shell {
                 "left" => self.send(Request::Step(-1)),
                 "right" => self.send(Request::Step(1)),
                 "delete" => {
-                    if let Some(id) = self.view.active {
+                    if let Some(id) = self.view.layout.current() {
                         self.send(Request::Detach(id))
                     }
                 }
@@ -298,26 +352,29 @@ impl Shell {
         cx.notify();
     }
 
-    fn bar(&self, w: &Window, cx: &mut Cx) -> impl IntoElement {
+    fn tab_strip(&self, pane: &Pane, width: f32, cx: &mut Cx) -> Stateful<Div> {
         let open = self.view.picker.is_some() || self.view.settings;
-        let width = (f32::from(w.viewport_size().width) - 290.).max(122.);
-        let tab_width = (width / self.view.tabs.len().max(1) as f32).clamp(125., 205.);
+        let group = pane.id;
+        let tab_width = (width / pane.ids.len().max(1) as f32).clamp(width.clamp(78., 125.), 205.);
         let mut tabs = row()
-            .id("tabs")
+            .id(("tabs", group))
             .min_w_0()
             .max_w(px(width))
             .h_full()
             .overflow_x_scroll()
-            .track_scroll(&self.tabs)
-            .on_scroll(cx.listener(|s, e: &ScrollEvent, _, _| {
+            .track_scroll(&self.tabs[&group])
+            .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, _| {
                 let y = e.delta.pixel_delta(px(20.)).y;
                 if y != px(0.) {
-                    s.send(Request::Step(if y > px(0.) { -1 } else { 1 }));
+                    s.send(Request::StepIn(group, if y > px(0.) { -1 } else { 1 }));
                 }
             }));
-        for (i, item) in self.view.tabs.iter().enumerate() {
+        for (i, tab) in pane.ids.iter().enumerate() {
+            let Some(item) = self.view.tabs.iter().find(|t| t.id == *tab) else {
+                continue;
+            };
             let id = item.id;
-            let active = self.view.active == Some(id) && !open;
+            let active = pane.selected == Some(id) && !open;
             let tip = format!(
                 "{} · {}\n{}",
                 item.app,
@@ -328,6 +385,7 @@ impl Shell {
                 id,
                 title: item.title.clone(),
                 index: i,
+                pane: group,
             };
             let weak = cx.weak_entity();
             tabs = tabs.child(
@@ -350,7 +408,11 @@ impl Shell {
                         b.bg(rgb(0x243b39))
                             .text_color(rgb(TEXT))
                             .border_b_2()
-                            .border_color(rgb(GREEN))
+                            .border_color(rgb(if self.view.layout.focused == group {
+                                GREEN
+                            } else {
+                                0x678982
+                            }))
                     })
                     .child(icon(
                         if item.mode == Mode::Embedded {
@@ -379,27 +441,40 @@ impl Shell {
                             s.send(Request::Detach(id));
                         })),
                     )
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .tooltip(move |_, cx| tooltip_view(tip.clone(), cx))
                     .on_click(cx.listener(move |s, _, _, _| s.send(Request::Select(id))))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |s, _, _, _| s.send(Request::Detach(id))),
                     )
                     .on_drag(drag, move |drag, _, _, cx| {
-                        let _ = weak.update(cx, |s, _| s.send(Request::Drag(drag.id)));
+                        let _ = weak.update(cx, |s, cx| {
+                            s.send(Request::Drag(drag.id));
+                            cx.notify();
+                        });
                         cx.new(|_| drag.clone())
                     })
                     .drag_over::<Drag>(move |b, d, _, _| {
                         let b = b.border_color(rgb(GREEN));
-                        if d.index > i {
+                        if d.pane != group || d.index > i {
                             b.border_l_2()
                         } else {
                             b.border_r_2()
                         }
                     })
-                    .on_drop(cx.listener(move |s, d: &Drag, _, _| s.send(Request::Move(d.id, id)))),
+                    .on_drop(cx.listener(move |s, d: &Drag, _, _| {
+                        s.send(Request::Dock(d.id, group, DropAt::Tab(id)))
+                    })),
             );
         }
+        tabs
+    }
+
+    fn bar(&self, w: &Window, cx: &mut Cx) -> impl IntoElement {
+        let divided = self.view.layout.divided();
+        let empty = self.view.tabs.is_empty();
+        let open = self.view.picker.is_some() || self.view.settings;
+        let width = (f32::from(w.viewport_size().width) - 330.).max(95.);
         let maximized = w.is_maximized();
         row()
             .h(px(BAR as f32))
@@ -417,7 +492,7 @@ impl Shell {
                     .child(icon("layers", 20.))
                     .window_control_area(WindowControlArea::Drag),
             )
-            .when(self.view.tabs.is_empty(), |b| {
+            .when(empty || divided, |b| {
                 b.child(
                     row()
                         .h_full()
@@ -427,8 +502,14 @@ impl Shell {
                         .window_control_area(WindowControlArea::Drag),
                 )
             })
-            .child(tabs)
-            .when(!self.view.tabs.is_empty(), |b| {
+            .when(!empty && !divided, |b| {
+                b.child(self.tab_strip(
+                    self.view.layout.pane(self.view.layout.focused).unwrap(),
+                    width,
+                    cx,
+                ))
+            })
+            .when(!empty && !divided, |b| {
                 b.child(
                     tool("add", "plus", self.t("Add window · Ctrl+Alt+O"))
                         .on_click(cx.listener(|s, _, _, _| s.send(Request::Pick))),
@@ -440,6 +521,26 @@ impl Shell {
                     .flex_1()
                     .window_control_area(WindowControlArea::Drag),
             )
+            .when(!empty && !open, |b| {
+                b.child(
+                    tool(
+                        "split-right",
+                        "columns-2",
+                        self.t("Split right · Ctrl+Alt+Right"),
+                    )
+                    .on_click(cx.listener(|s, _, _, _| s.send(Request::Split(Axis::Columns)))),
+                )
+                .child(
+                    tool("split-down", "rows-2", self.t("Split down · Ctrl+Alt+Down"))
+                        .on_click(cx.listener(|s, _, _, _| s.send(Request::Split(Axis::Rows)))),
+                )
+                .when(divided, |b| {
+                    b.child(
+                        tool("unify", "combine", self.t("Merge all panes · Ctrl+Alt+M"))
+                            .on_click(cx.listener(|s, _, _, _| s.send(Request::Flatten))),
+                    )
+                })
+            })
             .child(
                 tool("settings", "settings", self.t("Settings · Ctrl+,"))
                     .when(self.view.settings, |b| {
@@ -520,7 +621,7 @@ impl Shell {
                     .min_w_0()
                     .truncate()
                     .child(text)
-                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+                    .tooltip(move |_, cx| tooltip_view(hint.clone(), cx)),
             )
             .when(self.ready.is_some(), |b| {
                 b.child(
@@ -810,7 +911,7 @@ impl Shell {
                     )
                     .child(div().min_w_0().flex_1().truncate().child(title.clone()))
                     .child(icon("plus", 15.))
-                    .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
+                    .tooltip(move |_, cx| tooltip_view(title.clone(), cx))
                     .on_click(
                         cx.listener(move |s, _, _, _| s.send(Request::Attach(id, pid, s.mode))),
                     ),
@@ -831,7 +932,11 @@ impl Shell {
                             div()
                                 .text_size(px(19.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.t("Add window")),
+                                .child(self.t(match self.view.splitting {
+                                    Some(Axis::Columns) => "Add window on the right",
+                                    Some(Axis::Rows) => "Add window below",
+                                    None => "Add window",
+                                })),
                         )
                         .child(
                             row()
@@ -901,6 +1006,11 @@ impl Render for Shell {
             .font_family("Segoe UI")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .when(self.resizing.is_some(), |b| {
+                b.on_mouse_move(cx.listener(Self::resize_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::resize_end))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::resize_end))
+            })
             .child(self.bar(w, cx))
             .when_some(self.view.error.as_ref(), |b, e| {
                 b.child(
@@ -915,6 +1025,9 @@ impl Render for Shell {
                 col()
                     .min_h_0()
                     .flex_1()
+                    .when(!pick && !idle && !self.view.settings, |b| {
+                        b.child(self.workspace(w, cx))
+                    })
                     .when(pick, |b| b.child(self.picker(cx)))
                     .when(self.view.settings, |b| b.child(self.settings(cx)))
                     .when(!pick && idle, |b| b.child(self.home(cx))),
@@ -926,7 +1039,6 @@ impl Render for Shell {
 pub fn run() {
     gpui_kit::application().with_assets(Icons).run(|cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let options = WindowOptions {
             window_min_size: Some(size(px(490.), px(360.))),
@@ -939,7 +1051,13 @@ pub fn run() {
                 },
                 cx,
             ))),
-            ..TitleBar::window_options()
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
         };
         gpui_kit::open_window(options, cx, |w, cx| {
             w.set_window_title("RustWorkspace");
@@ -962,7 +1080,8 @@ pub fn run() {
                     mode: Mode::Auto,
                     cursor: 0,
                     scroll: ScrollHandle::new(),
-                    tabs: ScrollHandle::new(),
+                    tabs: HashMap::new(),
+                    resizing: None,
                     query: String::new(),
                     ready: None,
                     checking: false,

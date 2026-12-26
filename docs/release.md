@@ -1,7 +1,8 @@
 **Windows x64** · Download **RustWorkspace-setup.exe** to install for your account. Choose **RustWorkspace.exe** for a portable copy.
 
-- The installer supports English and Russian, Start menu integration and an optional desktop shortcut.
-- Settings now shows update progress, manual checks and a choice to restart or postpone for 24 hours.
-- Automatic checks run at startup and every six hours. The previous executable is restored if the new version fails to start.
+- Split any pane to the right or below. Drag tabs to any edge to arrange windows, or to the center to group them.
+- Drag a divider to resize, double-click to balance or press Esc to cancel. Each pane has its own tabs.
+- Use Ctrl+Alt+Right or Ctrl+Alt+Down to split and Ctrl+Alt+M to merge all panes.
+- The new GPUI backend sleeps between requested frames. Windows from the same process now share event hooks.
 
 Updates require GitHub CLI signed in to an account with access to this private repository. The app retrieves the signature automatically.

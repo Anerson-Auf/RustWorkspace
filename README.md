@@ -21,7 +21,10 @@ Already dragging a window by its title bar? Hold <kbd>Ctrl</kbd> and drop it on 
 | Action | Shortcut |
 | --- | --- |
 | Add a window | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>O</kbd> |
-| Switch tabs | Scroll over the tabs or press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> |
+| Split right or down | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>→</kbd> / <kbd>↓</kbd> |
+| Grow or shrink the active pane | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>+</kbd> / <kbd>−</kbd> |
+| Merge all panes | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>M</kbd> |
+| Switch tabs in a pane | Scroll over the tabs or press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> |
 | Reorder | Drag a tab onto another tab |
 | Return to desktop | Click ↗, middle-click the tab or drag it outside the window |
 | Choose a window | <kbd>↑</kbd> / <kbd>↓</kbd> then <kbd>Enter</kbd> |
@@ -31,6 +34,16 @@ Already dragging a window by its title bar? Hold <kbd>Ctrl</kbd> and drop it on 
 Close the group to restore all remaining windows. Apps keep running in their own processes, with their own audio and memory usage. Group shortcuts are registered only while the group is active and may be unavailable if another program has claimed them.
 
 **Language** · Open Settings and choose **System**, **English** or **Русский**. System follows the Windows display language and falls back to English. Changes apply immediately. The preference lives in `%LOCALAPPDATA%\RustWorkspace\language.json`.
+
+## Split View
+
+Click **Split right** or **Split down** in the top bar. With multiple tabs, the active tab moves into its own pane. With one tab, choose another window in the picker. Split any pane again to build a custom layout, for example a browser on the left with a terminal above chat on the right.
+
+- Drag a divider to resize. Double-click to balance the two sides or press **Esc** during a drag to cancel. Proportions are kept when you resize the workspace.
+- Drag a tab to an edge to split there, to the center to join a group, or onto another tab to reorder. An empty pane collapses automatically.
+- Use **＋** in a pane to add a window there. Merge a pane with its neighbor or use **Merge all panes** to return to a single tab bar.
+
+Layouts last for the current session. Each app may enforce its own minimum size.
 
 ## How tabs work
 
@@ -54,7 +67,7 @@ The app checks the RSA signature over the version and SHA-256 digest before runn
 <details>
 <summary><strong>Build and test</strong></summary>
 
-Use Rust for x64 MSVC, Visual Studio C++ Build Tools and the Windows SDK. GPUI comes through `gpui-kit`. The app icon is embedded in the Windows executable.
+Use Rust for x64 MSVC, Visual Studio C++ Build Tools and the Windows SDK. GPUI comes through `gpui-kit` with its `gpui-fast` backend. The app icon is embedded in the Windows executable.
 
 ```powershell
 cargo build --locked --release -p rustworkspace --bin rustworkspace -j 2
@@ -62,7 +75,7 @@ cargo test --locked --release -p rustworkspace --bin rustworkspace -j 2
 cargo test --locked --release -p rustworkspace --test hosting -j 2 native_round_trip -- --ignored
 ```
 
-The last test opens temporary Win32 windows on an interactive desktop. It covers both modes, switching tabs, resizing, minimizing and restoring windows when the shell disconnects. Replace `native_round_trip` with `preview` for a UI preview using synthetic window titles.
+The last test opens temporary Win32 windows on an interactive desktop. It covers both modes, switching tabs, splitting and resizing panes, minimizing and restoring windows when the shell disconnects. Replace `native_round_trip` with `preview` for a UI preview using synthetic window titles.
 
 </details>
 

@@ -15,7 +15,7 @@ use windows::{
 #[path = "../src/protocol.rs"]
 #[allow(dead_code)]
 mod protocol;
-use protocol::*;
+use protocol::{layout::*, *};
 
 fn window(name: &str) -> usize {
     let (tx, rx) = mpsc::channel();
@@ -56,6 +56,7 @@ fn fixture() {
     };
     let prefix = prefix.to_string_lossy();
     let _a = window(&format!("{prefix} alpha"));
+    let _c = window(&format!("{prefix} gamma"));
     let _b = window(&format!("{prefix} beta"));
     let _ = std::io::stdin().read_line(&mut String::new());
 }
@@ -144,6 +145,8 @@ fn native_round_trip() {
         wait_for(|| find("beta").is_ok());
         let a = find("alpha").unwrap();
         let b = find("beta").unwrap();
+        let c = find("gamma").unwrap();
+        let third = c.0 as usize;
         let id = a.0 as usize;
         let other = b.0 as usize;
         let visible = |h| IsWindowVisible(h).as_bool();
@@ -160,6 +163,7 @@ fn native_round_trip() {
             )
         };
         let initial = [snapshot(a), snapshot(b)];
+        let initial_c = snapshot(c);
         let rows = manager.send(Request::Pick).picker.unwrap();
         assert!(rows.iter().any(|item| item.id == id));
         let managed = manager.send(Request::Attach(id, pid, Mode::Auto));
@@ -174,7 +178,7 @@ fn native_round_trip() {
         let embedded = manager.send(Request::Attach(other, pid, Mode::Embedded));
         assert_eq!(embedded.tabs[1].mode, Mode::Embedded);
         wait_for(|| !visible(a) && visible(b) && GetParent(b).is_ok());
-        assert_eq!(manager.send(Request::Step(1)).active, Some(id));
+        assert_eq!(manager.send(Request::Step(1)).layout.current(), Some(id));
         wait_for(|| visible(a) && !visible(b));
         let before = rect(a);
         let host = HWND(shell as _);
@@ -193,10 +197,75 @@ fn native_round_trip() {
         wait_for(|| !visible(a));
         let _ = ShowWindowAsync(host, SW_RESTORE);
         wait_for(|| visible(a));
-        assert_eq!(manager.send(Request::Move(other, id)).tabs[0].id, other);
+        let view = manager.send(Request::Dock(other, 0, DropAt::Tab(id)));
+        assert_eq!(view.layout.pane(0).unwrap().ids, [other, id]);
+        let mut timings = Vec::new();
+        for n in 0..40 {
+            let start = std::time::Instant::now();
+            let view = manager.send(Request::Step(1));
+            let to_a = n % 2 == 1;
+            assert_eq!(view.layout.current(), Some(if to_a { id } else { other }));
+            while visible(a) != to_a || visible(b) == to_a {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::yield_now();
+            }
+            timings.push(start.elapsed());
+        }
+        timings.sort();
+        println!(
+            "40 host switches to native visibility: median {:?}, p95 {:?}",
+            timings[19], timings[37]
+        );
+        let view = manager.send(Request::Split(Axis::Columns));
+        let geometry = view.layout.geometry(Frame::new(600., 390.));
+        assert_eq!(geometry.panes.len(), 2);
+        let divider = geometry.bars[0].id;
+        wait_for(|| visible(a) && visible(b) && rect(b).right < rect(a).left);
+        let half = rect(a).left;
+        manager.send(Request::Resize(divider, 6500, true));
+        wait_for(|| rect(a).left > half + 10 && rect(b).right < rect(a).left);
+        let wider = rect(a).left;
+        manager.send(Request::Nudge(true));
+        wait_for(|| rect(a).left < wider);
+        let right = rect(a);
+        let left = rect(b);
+        let picker = manager.send(Request::Split(Axis::Rows));
+        assert_eq!(picker.splitting, Some(Axis::Rows));
+        let nested = manager.send(Request::Attach(third, pid, Mode::Managed));
+        let inner = nested.layout.geometry(Frame::new(600., 390.)).bars[1].id;
+        wait_for(|| {
+            visible(a)
+                && visible(b)
+                && visible(c)
+                && rect(a).bottom < rect(c).top
+                && rect(b) == left
+        });
+        manager.send(Request::Resize(inner, 4000, true));
+        wait_for(|| rect(b) == left && rect(a).bottom < rect(c).top && rect(a).left == right.left);
+        let group = nested.layout.owner(id).unwrap().id;
+        manager.send(Request::Dock(third, group, DropAt::Center));
+        wait_for(|| !visible(a) && visible(c) && visible(b) && rect(c) == right);
+        manager.send(Request::StepIn(group, -1));
+        wait_for(|| visible(a) && !visible(c) && visible(b));
+        manager.send(Request::Detach(third));
+        wait_for(|| snapshot(c) == initial_c);
+        manager.send(Request::Settings);
+        wait_for(|| !visible(a) && !visible(b));
+        manager.send(Request::Cancel);
+        wait_for(|| visible(a) && visible(b));
+        manager.send(Request::Flatten);
+        wait_for(|| visible(a) && !visible(b));
+        let view = manager.send(Request::Split(Axis::Rows));
+        wait_for(|| visible(a) && visible(b) && rect(b).bottom < rect(a).top);
+        manager.send(Request::Merge(view.layout.focused));
+        wait_for(|| visible(a) && !visible(b));
         assert_eq!(manager.send(Request::Detach(other)).tabs.len(), 1);
         wait_for(|| snapshot(b) == initial[1] && GetParent(b).is_err());
+        let picker = manager.send(Request::Split(Axis::Columns));
+        assert_eq!(picker.splitting, Some(Axis::Columns));
+        assert!(picker.picker.is_some());
         manager.send(Request::Attach(other, pid, Mode::Embedded));
+        wait_for(|| visible(a) && visible(b) && rect(a).right < rect(b).left);
         drop(manager);
         wait_for(|| [snapshot(a), snapshot(b)] == initial);
         let mut manager = Manager::start(shell);
@@ -217,6 +286,7 @@ fn native_round_trip() {
 fn preview() {
     let profile = std::env::temp_dir().join(format!("rw-preview-{}", std::process::id()));
     std::fs::create_dir(&profile).unwrap();
+    window("Сборка · RustWorkspace");
     window("План на неделю — заметки");
     window(&"Терминал · Длинный заголовок ".repeat(12));
     let mut child = Command::new(env!("CARGO_BIN_EXE_rustworkspace"))
@@ -227,8 +297,9 @@ fn preview() {
         .spawn()
         .unwrap();
     for _ in 0..1100 {
-        if child.try_wait().unwrap().is_some() {
+        if let Some(status) = child.try_wait().unwrap() {
             let _ = std::fs::remove_dir_all(&profile);
+            assert!(status.success(), "preview exited with {status}");
             return;
         }
         thread::sleep(Duration::from_millis(100));

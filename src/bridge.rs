@@ -18,13 +18,15 @@ impl Bridge {
             .stdout(Stdio::piped())
             .spawn()?;
         let pid = process.id();
-        let mut input = process.stdin.take().unwrap();
+        let mut input = std::io::BufWriter::new(process.stdin.take().unwrap());
         let output = process.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<Request>();
         let (send, recv) = async_channel::bounded(8);
         std::thread::spawn(move || {
             for cmd in rx {
-                if serde_json::to_writer(&mut input, &cmd).is_err() || writeln!(input).is_err() {
+                if serde_json::to_writer(&mut input, &cmd).is_err()
+                    || writeln!(input).and_then(|_| input.flush()).is_err()
+                {
                     break;
                 }
             }
@@ -43,8 +45,10 @@ impl Bridge {
     }
 
     pub fn send(&self, cmd: Request) {
-        unsafe {
-            let _ = AllowSetForegroundWindow(self.pid);
+        if !matches!(cmd, Request::Resize(..)) {
+            unsafe {
+                let _ = AllowSetForegroundWindow(self.pid);
+            }
         }
         let _ = self.tx.send(cmd);
     }
