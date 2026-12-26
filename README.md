@@ -54,6 +54,8 @@ Start with **Auto**. If an app has trouble resizing or accepting keyboard input,
 | **Managed** | Keeps the app's top-level window and synchronizes its frame, bounds and visibility. Recommended for browsers, terminals and chat apps. |
 | **Embedded** | Uses Win32 `SetParent` to place the app inside a native host. Experimental. Auto only selects it for a few classic window classes with matching DPI awareness. |
 
+Managed mode keeps Chromium and Qt windows mapped during tab switches where Windows allows it. RustWorkspace temporarily masks inactive windows and requests a fresh frame when they return. To recover a blank panel after upgrading, detach the affected app and add it again in **Auto** or **Managed** mode.
+
 Some apps draw their own title bars, open separate dialogs or recreate their windows. Fullscreen behavior and taskbar grouping vary by app. Elevated, protected and system windows may be unavailable.
 
 ## Updates
@@ -78,7 +80,9 @@ cargo test --locked -p rustworkspace --test hosting -j 2 -- --ignored --exact na
 
 The `tabs` test uses simulated windows and pipe messages. It covers adding, switching, reordering and detaching tabs, including restoration after group closure or a broken pipe.
 
-`native_round_trip` creates three temporary Win32 windows and a shell on a private desktop. It checks that the desktop is not receiving input and disables group shortcuts. It exercises both hosting modes, pane resizing, switching, minimizing and disconnect recovery. The separate `preview` test opens a visible UI on the current desktop.
+`native_round_trip` creates four temporary Win32 windows and a shell on a private desktop. It checks that the desktop is not receiving input and disables group shortcuts. It exercises both hosting modes, pane resizing, switching, minimizing and disconnect recovery. The separate `preview` test opens a visible UI on the current desktop.
+
+For the compositor regression test, point `RW_TEST_CHROMIUM` at a standalone Chromium test executable and run `cargo test --locked --release -p rustworkspace --test hosting -j 2 chromium::compositor -- --ignored --exact`. It opens visible test windows on the current desktop, loads a local page in a temporary profile, switches tabs, checks for fresh animation frames and verifies that the window is restored when the host disconnects.
 
 </details>
 

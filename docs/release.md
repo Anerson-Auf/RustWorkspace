@@ -1,8 +1,9 @@
 **Windows x64** · Download **RustWorkspace-setup.exe** to install for your account. Choose **RustWorkspace.exe** for a portable copy.
 
-- Split any pane to the right or below. Drag tabs to any edge to arrange windows, or to the center to group them.
-- Drag a divider to resize, double-click to balance or press Esc to cancel. Each pane has its own tabs.
-- Use Ctrl+Alt+Right or Ctrl+Alt+Down to split and Ctrl+Alt+M to merge all panes.
-- The new GPUI backend sleeps between requested frames. Windows from the same process now share event hooks.
+- Fixed a Split View race that could leave active windows behind the workspace after a split, resize or focus change.
+- Managed Chromium, Discord and Telegram windows now stay mapped during tab switches where supported. Returning to a tab requests a fresh frame to prevent a black surface.
+- Restoring or detaching an inactive tab also releases its temporary visibility mask.
+
+Restart RustWorkspace to apply the update. Add affected windows again using Auto or Managed mode.
 
 Updates require GitHub CLI signed in to an account with access to this private repository. The app retrieves the signature automatically.

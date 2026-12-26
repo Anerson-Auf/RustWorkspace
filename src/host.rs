@@ -90,6 +90,7 @@ struct Host {
     shortcuts: bool,
     keys: (bool, bool),
     drag: Option<(usize, usize)>,
+    settling: Cell<Option<(usize, u8)>>,
 }
 
 impl Host {
@@ -104,6 +105,7 @@ impl Host {
             shortcuts,
             keys: (false, false),
             drag: None,
+            settling: Cell::new(None),
         }
     }
 
@@ -183,6 +185,62 @@ impl Host {
         for guest in outgoing {
             guest.hide();
         }
+        self.schedule_check(3);
+    }
+
+    // SWP_ASYNCWINDOWPOS runs on each app's own input queue. A successful
+    // return can precede both the actual show and a later shell activation.
+    // Coalesce bursts, then verify the completed stack without an idle poll.
+    fn schedule_check(&self, remaining: u8) {
+        if let Some((timer, n)) = self.settling.get() {
+            self.settling.set(Some((timer, n.max(remaining))));
+        } else if remaining > 0 {
+            let delay = match remaining {
+                3 => 40,
+                2 => 80,
+                _ => 160,
+            };
+            let timer = unsafe { SetTimer(None, 0, delay, None) };
+            if timer != 0 {
+                self.settling.set(Some((timer, remaining)));
+            }
+        }
+    }
+
+    fn settle(&self, timer: usize) -> bool {
+        let Some((id, remaining)) = self.settling.get() else {
+            return false;
+        };
+        if timer != id {
+            return false;
+        }
+        unsafe {
+            let _ = KillTimer(None, id);
+        }
+        self.settling.set(None);
+        if self.settings
+            || self.picker.is_some()
+            || self.drag.is_some()
+            || area(self.shell).is_none()
+        {
+            return true;
+        }
+        let mut panes = Vec::new();
+        for t in &self.tabs {
+            if let Some(r) = t.bounds.get()
+                && t.guest.valid()
+            {
+                if t.guest.needs_show() {
+                    t.guest.position(r, false);
+                }
+                panes.push(t.guest.surface);
+            }
+        }
+        if !panes.is_empty() {
+            repair_stack(self.shell, &panes);
+            self.schedule_check(remaining - 1);
+        }
+        true
     }
 
     fn select(&mut self, id: usize) {
@@ -458,6 +516,9 @@ impl Host {
                     }
                 }
             }
+            if inside && self.tabs.iter().any(|t| t.bounds.get().is_some()) {
+                self.schedule_check(3);
+            }
             if front == self.shell
                 && self.tabs.iter().any(|t| t.bounds.get().is_some())
                 && GetWindow(front, GW_HWNDPREV)
@@ -573,6 +634,61 @@ impl Host {
     }
 }
 
+// Restore only panes that actually fell behind the shell. Placing them
+// relative to the shell avoids raising the workspace over other apps.
+// Lowering our own shell below the contiguous group also works when Windows
+// rejects HWND_TOP for a guest process without foreground privileges.
+fn repair_stack(shell: HWND, panes: &[HWND]) {
+    unsafe {
+        let flags =
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+        // In the usual case the visible panes immediately precede the shell.
+        let mut cursor = shell;
+        let mut found = 0;
+        for _ in 0..panes.len() + 8 {
+            let Ok(h) = GetWindow(cursor, GW_HWNDPREV) else {
+                break;
+            };
+            cursor = h;
+            if panes.contains(&h) {
+                found += 1;
+                if found == panes.len() {
+                    return;
+                }
+            }
+        }
+        cursor = shell;
+        let mut last = shell;
+        let mut contiguous = true;
+        let mut behind = Vec::new();
+        for _ in 0..512 {
+            let Ok(h) = GetWindow(cursor, GW_HWNDNEXT) else {
+                break;
+            };
+            cursor = h;
+            if panes.contains(&h) {
+                if contiguous {
+                    last = h;
+                } else {
+                    behind.push(h);
+                }
+                found += 1;
+                if found >= panes.len() {
+                    break;
+                }
+            } else if IsWindowVisible(h).as_bool() {
+                contiguous = false;
+            }
+        }
+        if last != shell {
+            let _ = SetWindowPos(shell, Some(last), 0, 0, 0, 0, flags);
+        }
+        for h in behind {
+            let _ = SetWindowPos(h, Some(shell), 0, 0, 0, 0, flags);
+        }
+    }
+}
+
 fn read_input(input: impl BufRead, tx: mpsc::Sender<Request>, mut notify: impl FnMut(u32)) {
     for line in input.lines().map_while(Result::ok) {
         if let Ok(cmd) = serde_json::from_str::<Request>(&line) {
@@ -632,6 +748,7 @@ fn serve(
             }
             let cmd = match msg.message {
                 INPUT => rx.try_recv().ok(),
+                WM_TIMER if host.settle(msg.wParam.0) => None,
                 WM_TIMER => host.drag_end(msg.wParam.0, &mut output)?,
                 WM_HOTKEY if shortcuts => match msg.wParam.0 {
                     1 => Some(Request::Step(1)),

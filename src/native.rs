@@ -1,4 +1,9 @@
+#[path = "native/mask.rs"]
+mod mask;
 use crate::protocol::{BAR, Item, Mode};
+use mask::Mask;
+use std::cell::RefCell;
+use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
 use windows::{
     Win32::{
         Foundation::*,
@@ -217,6 +222,9 @@ pub struct Guest {
     extended: u32,
     placement: WINDOWPLACEMENT,
     pub surface: HWND,
+    keep_mapped: bool,
+    initial_region: Option<mask::Region>,
+    mask: RefCell<Option<Mask>>,
     shell: HWND,
 }
 
@@ -241,10 +249,8 @@ impl Guest {
             .as_bool();
             let mut class = [0; 128];
             let n = GetClassNameW(h, &mut class);
-            let classic = matches!(
-                String::from_utf16_lossy(&class[..n as _]).as_str(),
-                "Notepad" | "WordPadClass" | "MSPaintApp"
-            );
+            let class = String::from_utf16_lossy(&class[..n as _]);
+            let classic = matches!(class.as_str(), "Notepad" | "WordPadClass" | "MSPaintApp");
             item.mode = match requested {
                 Mode::Embedded if !dpi_ok => {
                     return Err("Incompatible DPI settings. Try Managed mode.");
@@ -255,7 +261,15 @@ impl Guest {
             };
             SetPropW(h, CLAIM, Some(HANDLE(shell.0)))
                 .map_err(|_| "Access denied. Choose an app with the same privileges.")?;
+            let keep_mapped = item.mode == Mode::Managed && mask::compositor_app(&item.app, &class);
             let mut guest = Self {
+                keep_mapped,
+                initial_region: if keep_mapped {
+                    mask::Region::snapshot(h)
+                } else {
+                    None
+                },
+                mask: RefCell::new(None),
                 item,
                 style,
                 extended,
@@ -263,7 +277,11 @@ impl Guest {
                 surface: h,
                 shell,
             };
-            let _ = ShowWindow(h, SW_HIDE);
+            if !keep_mapped {
+                let _ = ShowWindow(h, SW_HIDE);
+            } else if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
             let borderless =
                 style & !(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE | WS_MINIMIZE | WS_VISIBLE).0;
             change(
@@ -272,6 +290,12 @@ impl Guest {
                 (extended & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE).0)
                     | WS_EX_TOOLWINDOW.0,
             )?;
+            // Rebuilding a themed non-client frame can discard the app's
+            // custom window region. Leave shaped managed windows in their
+            // original frame and only change their placement and visibility.
+            if guest.initial_region.is_some() {
+                return Ok(guest);
+            }
             if guest.item.mode == Mode::Embedded {
                 guest.surface = CreateWindowExW(
                     WS_EX_TOOLWINDOW,
@@ -296,7 +320,8 @@ impl Guest {
                 SetParent(h, Some(guest.surface))
                     .map_err(|_| "Embedding failed. Try Managed mode.")?;
             } else {
-                change(h, GWL_STYLE, borderless | WS_POPUP.0)?;
+                let visible = if keep_mapped { WS_VISIBLE.0 } else { 0 };
+                change(h, GWL_STYLE, borderless | WS_POPUP.0 | visible)?;
             }
             SetWindowPos(
                 h,
@@ -323,9 +348,34 @@ impl Guest {
         unsafe {
             if self.valid() {
                 let _ = ShowOwnedPopups(hwnd(self.item.id), false);
+                if self.keep_mapped && !IsHungAppWindow(self.surface).as_bool() {
+                    let mut mask = self.mask.borrow_mut();
+                    if mask.is_none() {
+                        *mask = Mask::apply(self.surface);
+                    }
+                    if mask.is_some() {
+                        return;
+                    }
+                }
                 let _ = ShowWindowAsync(self.surface, SW_HIDE);
             }
         }
+    }
+
+    fn reveal(&self) {
+        let mut mask = self.mask.borrow_mut();
+        if let Some(hidden) = mask.as_mut()
+            && hidden.remove(self.surface)
+        {
+            *mask = None;
+        }
+    }
+
+    pub fn needs_show(&self) -> bool {
+        self.mask.borrow().is_some()
+            || unsafe {
+                !IsWindowVisible(self.surface).as_bool() || IsIconic(self.surface).as_bool()
+            }
     }
 
     pub fn position(&self, rect: RECT, raise: bool) {
@@ -336,7 +386,29 @@ impl Guest {
             let h = hwnd(self.item.id);
             let w = (rect.right - rect.left).max(1);
             let height = (rect.bottom - rect.top).max(1);
+            let resume = self.keep_mapped && self.needs_show();
             let mut flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_SHOWWINDOW;
+            if resume {
+                if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+                    let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+                }
+                // A compositor can stay suspended after uncovering an unchanged
+                // client area. Resize under the mask, then restore the exact
+                // layout bounds after releasing it to request a fresh frame.
+                if height > 1 && self.mask.borrow().is_some() {
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        rect.left,
+                        rect.top,
+                        w,
+                        height - 1,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                    );
+                }
+                self.reveal();
+                flags |= SWP_NOCOPYBITS;
+            }
             if !raise {
                 flags |= SWP_NOZORDER;
             }
@@ -352,6 +424,14 @@ impl Guest {
                 height,
                 flags,
             );
+            if resume {
+                let _ = RedrawWindow(
+                    Some(h),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+                );
+            }
             if raise {
                 let _ = ShowOwnedPopups(h, true);
             }
@@ -377,26 +457,41 @@ impl Drop for Guest {
         let h = hwnd(self.item.id);
         unsafe {
             if self.valid() {
-                let _ = ShowWindow(h, SW_HIDE);
+                if !self.keep_mapped {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
                 if self.surface != h && GetParent(h).ok() == Some(self.surface) {
                     let _ = SetParent(h, None);
                 }
-                let _ = change(h, GWL_STYLE, self.style & !WS_VISIBLE.0);
+                let style = if self.keep_mapped {
+                    self.style
+                } else {
+                    self.style & !WS_VISIBLE.0
+                };
                 let _ = change(h, GWL_EXSTYLE, self.extended);
-                let _ = SetWindowPos(
-                    h,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
+                if self.initial_region.is_none() {
+                    let _ = change(h, GWL_STYLE, style);
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
                 let _ = SetWindowPlacement(h, &self.placement);
                 if !IsWindowVisible(h).as_bool() {
                     let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
                 }
+                // Restoring the non-client frame may reset the region.
+                // Keep a parked surface masked until its placement is final.
+                self.reveal();
                 let _ = ShowOwnedPopups(h, true);
+                if let Some(region) = self.initial_region.take() {
+                    region.restore(h);
+                }
                 let _ = RemovePropW(h, CLAIM);
             }
             if self.surface != h && GetParent(h).ok() != Some(self.surface) {

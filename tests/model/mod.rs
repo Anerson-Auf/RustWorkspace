@@ -35,6 +35,7 @@ pub struct Desktop {
     pub focused: Option<HWND>,
     pub cursor: POINT,
     pub timer: Option<usize>,
+    pub settle_timer: Option<usize>,
     pub queue: std::collections::VecDeque<MSG>,
 }
 
@@ -130,6 +131,9 @@ pub mod Win32 {
         pub use ::windows::Win32::Graphics::Dwm;
         pub mod Gdi {
             use super::super::Foundation::*;
+            pub use ::windows::Win32::Graphics::Gdi::{
+                RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
+            };
             pub fn ClientToScreen(_: HWND, _: &mut POINT) -> ::windows::core::BOOL {
                 true.into()
             }
@@ -226,12 +230,13 @@ pub mod Win32 {
                 GetWindowTextW, HWND_TOP, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW,
                 MSG, PM_NOREMOVE, PeekMessageW, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SW_HIDE,
                 SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-                WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WINDOWPLACEMENT,
-                WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_HOTKEY, WM_QUIT, WM_SETICON, WM_TIMER,
-                WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
-                WS_MINIMIZE, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+                SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX,
+                WINDOW_STYLE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_HOTKEY,
+                WM_QUIT, WM_SETICON, WM_TIMER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+                WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MINIMIZE, WS_POPUP, WS_THICKFRAME,
+                WS_VISIBLE,
             };
             use core::{BOOL, PCWSTR};
             pub fn GetForegroundWindow() -> HWND {
@@ -265,6 +270,9 @@ pub mod Win32 {
             pub fn IsIconic(_: HWND) -> BOOL {
                 desktop(|d| d.minimized).into()
             }
+            pub fn IsZoomed(h: HWND) -> BOOL {
+                window(h.0 as _, |w| w.style & WS_MAXIMIZE.0 != 0).into()
+            }
             pub fn IsHungAppWindow(_: HWND) -> BOOL {
                 false.into()
             }
@@ -282,7 +290,11 @@ pub mod Win32 {
                 Ok(())
             }
             pub use GetWindowRect as GetClientRect;
-            pub fn SetTimer(_: Option<HWND>, _: usize, _: u32, _: Option<()>) -> usize {
+            pub fn SetTimer(_: Option<HWND>, _: usize, delay: u32, _: Option<()>) -> usize {
+                if delay != 32 {
+                    desktop(|d| assert!(d.settle_timer.replace(18).is_none()));
+                    return 18;
+                }
                 desktop(|d| {
                     assert!(d.timer.is_none());
                     d.timer = Some(17)
@@ -290,7 +302,14 @@ pub mod Win32 {
                 17
             }
             pub fn KillTimer(_: Option<HWND>, timer: usize) {
-                assert_eq!(desktop(|d| d.timer.take()), Some(timer))
+                assert_eq!(
+                    desktop(|d| if timer == 18 {
+                        d.settle_timer.take()
+                    } else {
+                        d.timer.take()
+                    }),
+                    Some(timer)
+                )
             }
             pub fn GetWindowThreadProcessId(h: HWND, pid: Option<&mut u32>) {
                 *pid.unwrap() = window(h.0 as _, |w| w.pid);
@@ -399,6 +418,7 @@ pub mod Win32 {
                 });
                 Ok(())
             }
+            #[expect(clippy::too_many_arguments, reason = "matches the Win32 signature")]
             pub fn CreateWindowExW(
                 _: WINDOW_EX_STYLE,
                 _: PCWSTR,

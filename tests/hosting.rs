@@ -22,6 +22,9 @@ mod protocol;
 use protocol::{layout::*, *};
 
 fn window_on(name: &str, private: Option<&str>) -> usize {
+    fixture_window(name, private, false)
+}
+fn fixture_window(name: &str, private: Option<&str>, qt: bool) -> usize {
     let (tx, rx) = mpsc::channel();
     let name = HSTRING::from(name);
     let private = private.map(str::to_owned);
@@ -30,9 +33,31 @@ fn window_on(name: &str, private: Option<&str>) -> usize {
             desktop::enter(&desk).unwrap();
         }
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let class = if qt {
+            unsafe extern "system" fn window_proc(
+                h: HWND,
+                msg: u32,
+                wp: WPARAM,
+                lp: LPARAM,
+            ) -> LRESULT {
+                unsafe { DefWindowProcW(h, msg, wp, lp) }
+            }
+            let spec = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                    .unwrap()
+                    .into(),
+                lpszClassName: w!("Qt6QWindowIcon"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&spec), 0);
+            spec.lpszClassName
+        } else {
+            w!("STATIC")
+        };
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("STATIC"),
+            class,
             &name,
             WS_OVERLAPPEDWINDOW,
             50,
@@ -65,6 +90,7 @@ fn fixture() {
     let prefix = prefix.to_string_lossy();
     let desk = std::env::var(desktop::TEST_DESKTOP).unwrap();
     let _a = window_on(&format!("{prefix} alpha"), Some(&desk));
+    fixture_window(&format!("{prefix} qt"), Some(&desk), true);
     let _c = window_on(&format!("{prefix} gamma"), Some(&desk));
     let _b = window_on(&format!("{prefix} beta"), Some(&desk));
     let _ = std::io::stdin().read_line(&mut String::new());
@@ -87,9 +113,13 @@ struct Manager {
 }
 impl Manager {
     fn start(shell: usize, desk: &str, pid: u32) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rustworkspace"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustworkspace"));
+        command.env(desktop::TEST_DESKTOP, desk);
+        Self::spawn(command, shell, pid)
+    }
+    fn spawn(mut command: Command, shell: usize, pid: u32) -> Self {
+        let mut child = command
             .args(["--host", &shell.to_string()])
-            .env(desktop::TEST_DESKTOP, desk)
             .env("RUSTWORKSPACE_PICKER_PID", pid.to_string())
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
@@ -114,13 +144,16 @@ impl Manager {
         view
     }
     #[track_caller]
-    fn send(&mut self, cmd: Request) -> View {
+    fn post(&mut self, cmd: Request) {
         writeln!(
             self.child.stdin.as_mut().unwrap(),
             "{}",
             serde_json::to_string(&cmd).unwrap()
         )
         .unwrap();
+    }
+    fn send(&mut self, cmd: Request) -> View {
+        self.post(cmd);
         self.recv()
     }
 }
@@ -201,7 +234,7 @@ fn native_round_trip() {
         let initial = [snapshot(a), snapshot(b)];
         let initial_c = snapshot(c);
         let rows = manager.send(Request::Pick).picker.unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(rows.iter().all(|item| item.pid == pid));
         assert!(rows.iter().any(|item| item.id == id));
         let managed = manager.send(Request::Attach(id, pid, Mode::Auto));
@@ -279,6 +312,19 @@ fn native_round_trip() {
         assert_eq!(geometry.panes.len(), 2);
         let divider = geometry.bars[0].id;
         wait_for(|| visible(a) && visible(b) && rect(b).right < rect(a).left);
+        let surface = GetParent(b).unwrap();
+        assert_panes_above(host, &[a, surface]);
+        // Simulate one late z-order change after a divider interaction.
+        SetWindowPos(
+            a,
+            Some(host),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )
+        .unwrap();
         let half = rect(a).left;
         let left_half = rect(b).right;
         manager.send(Request::Resize(divider, 6500, true));
@@ -287,6 +333,7 @@ fn native_round_trip() {
                 && rect(b).right > left_half + 10
                 && rect(b).right < rect(a).left
         });
+        assert_panes_above(host, &[a, surface]);
         let wider = rect(a).left;
         let wider_left = rect(b).right;
         manager.send(Request::Nudge(true));
@@ -314,6 +361,7 @@ fn native_round_trip() {
                 && rect(a).bottom < rect(c).top
                 && rect(a).left == right.left
         });
+        assert_panes_above(host, &[a, surface, c]);
         let group = nested.layout.owner(id).unwrap().id;
         manager.send(Request::Dock(third, group, DropAt::Center));
         wait_for(|| !visible(a) && visible(c) && visible(b) && rect(c) == right);
@@ -341,6 +389,10 @@ fn native_round_trip() {
         drop(manager);
         wait_for(|| [snapshot(a), snapshot(b)] == initial);
         let mut manager = Manager::start(shell, &desk, pid);
+        let qt = find("qt").unwrap();
+        for _ in 0..5 {
+            check_region(&mut manager, qt, pid);
+        }
         manager.send(Request::Attach(id, pid, Mode::Managed));
         PostMessageW(Some(a), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
         assert!(manager.recv().tabs.is_empty());
@@ -381,4 +433,63 @@ fn preview() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(profile);
+}
+
+#[track_caller]
+fn assert_panes_above(shell: HWND, surfaces: &[HWND]) {
+    // WS_VISIBLE does not tell us whether the shell itself covers the guest.
+    wait_for(|| unsafe {
+        let mut h = shell;
+        let mut found = 0;
+        for _ in 0..512 {
+            let Ok(above) = GetWindow(h, GW_HWNDPREV) else {
+                break;
+            };
+            if surfaces.contains(&above) {
+                found += 1;
+            }
+            if found == surfaces.len() {
+                return true;
+            }
+            h = above;
+        }
+        false
+    });
+}
+
+#[path = "support/chromium.rs"]
+mod chromium;
+
+fn check_region(manager: &mut Manager, qt: HWND, pid: u32) {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let clip = CreateRectRgn(3, 5, 350, 210);
+        assert_ne!(SetWindowRgn(qt, Some(clip), true), 0);
+        // The other GUI thread may still be applying SetWindowRgn.
+        let restored = || {
+            let mut r = RECT::default();
+            !chromium::masked(qt)
+                && GetWindowRgnBox(qt, &mut r) == SIMPLEREGION
+                && r == RECT {
+                    left: 3,
+                    top: 5,
+                    right: 350,
+                    bottom: 210,
+                }
+        };
+        wait_for(restored);
+        let id = qt.0 as usize;
+        manager.send(Request::Attach(id, pid, Mode::Auto));
+        manager.send(Request::Settings);
+        wait_for(|| chromium::masked(qt));
+        assert!(IsWindowVisible(qt).as_bool());
+        manager.send(Request::Cancel);
+        wait_for(restored);
+        manager.send(Request::Settings);
+        wait_for(|| chromium::masked(qt));
+        let view = manager.send(Request::Detach(id));
+        assert!(view.tabs.is_empty());
+        wait_for(restored);
+        manager.send(Request::Cancel);
+    }
 }

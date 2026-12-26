@@ -5,11 +5,15 @@ mod model;
 #[path = "../src/protocol.rs"]
 mod protocol;
 
+// The model omits unused return values. The same source is linted against
+// the real Win32 signatures in the binary target.
+#[expect(clippy::let_unit_value, reason = "Win32 stubs return unit")]
 mod native {
     use crate::model as windows;
     include!("../src/native.rs");
 }
 
+#[expect(clippy::let_unit_value, reason = "Win32 stubs return unit")]
 mod host {
     use crate::model as windows;
     use crate::model::{candidate, list, title};
