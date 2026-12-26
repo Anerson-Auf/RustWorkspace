@@ -98,6 +98,20 @@ impl Language {
             }
             "The app rejected the frame change." => "Приложение отклонило смену рамки",
             "Checking for updates…" => "Проверяем обновления…",
+            "Automatic checks every 6 hours" => "Автопроверка каждые 6 часов",
+            "Update failed. Previous version restored." => {
+                "Обновление не удалось. Возвращена предыдущая версия."
+            }
+            "Update installed." => "Обновление установлено.",
+            "Updates" => "Обновления",
+            "Update ready" => "Доступно обновление",
+            "Downloading" => "Загрузка",
+            "Restart now" => "Перезапустить",
+            "Tomorrow" => "Завтра",
+            "Reminder set for tomorrow" => "Напомним завтра",
+            "Restarting returns all windows to the desktop." => {
+                "При перезапуске окна вернутся на рабочий стол."
+            }
             "Up to date" => "Последняя версия",
             "Return to desktop" => "Вернуть на рабочий стол",
             "Add window · Ctrl+Alt+O" => "Добавить окно · Ctrl+Alt+O",

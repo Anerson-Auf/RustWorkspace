@@ -54,6 +54,7 @@ struct Shell {
     query: String,
     ready: Option<update::Ready>,
     checking: bool,
+    progress: Option<u8>,
     status: String,
 }
 
@@ -120,30 +121,62 @@ impl Shell {
     }
 
     fn check(&mut self, manual: bool, cx: &mut Cx) {
-        if self.checking {
+        if self.checking || self.ready.is_some() {
             return;
         }
         self.checking = true;
         self.status = "Checking for updates…".into();
         cx.notify();
-        let task = cx.background_executor().spawn(async { update::check() });
+        let (tx, rx) = async_channel::bounded(2);
+        let task = cx
+            .background_executor()
+            .spawn(async move { update::check(manual, tx) });
+        cx.spawn(async move |weak, cx| {
+            while let Ok(percent) = rx.recv().await {
+                let _ = weak.update(cx, |s, cx| {
+                    if s.checking && s.progress != Some(percent) {
+                        s.progress = Some(percent);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |s, cx| {
                 s.checking = false;
+                s.progress = None;
                 s.status = match result {
                     Ok(Some(ready)) => {
                         s.ready = Some(ready);
                         String::new()
                     }
                     Ok(None) if manual => "Up to date".into(),
-                    Err(msg) if manual => msg.into(),
+                    Err(msg) => msg.into(),
                     _ => String::new(),
                 };
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn restart(&mut self, cx: &mut Cx) {
+        if let Some(ready) = &self.ready {
+            match ready.launch() {
+                Ok(()) => {
+                    self.send(Request::Exit);
+                    cx.quit();
+                }
+                Err(error) => {
+                    self.status = error.into();
+                    self.ready = None;
+                    self.send(Request::Settings);
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn send(&self, cmd: Request) {
@@ -425,24 +458,10 @@ impl Shell {
                     tool(
                         "update",
                         "download",
-                        format!("{} · {}", self.t("Update and restart"), r.version),
+                        format!("{} · {}", self.t("Update ready"), r.version),
                     )
                     .text_color(rgb(GREEN))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if let Some(r) = &s.ready {
-                            match r.launch() {
-                                Ok(()) => {
-                                    s.send(Request::Exit);
-                                    cx.quit();
-                                }
-                                Err(error) => {
-                                    s.status = error.into();
-                                    s.send(Request::Pick);
-                                    cx.notify();
-                                }
-                            }
-                        }
-                    })),
+                    .on_click(cx.listener(|s, _, _, _| s.send(Request::Settings))),
                 )
             })
             .child(
@@ -475,29 +494,89 @@ impl Shell {
             )
     }
 
-    fn footer(&self, cx: &mut Cx) -> impl IntoElement {
+    fn update_controls(&self, cx: &mut Cx) -> impl IntoElement {
+        let text = if let Some(ready) = &self.ready {
+            format!("{} · v{}", self.t("Update ready"), ready.version)
+        } else if let Some(value) = self.progress {
+            format!("{} · {value}%", self.t("Downloading"))
+        } else if self.status.is_empty() && self.view.settings {
+            self.t("Automatic checks every 6 hours").to_owned()
+        } else if self.status.is_empty() {
+            format!("RustWorkspace v{}", update::CURRENT)
+        } else {
+            self.language.text(&self.status).to_owned()
+        };
+        let hint = text.clone();
         row()
             .w_full()
-            .justify_between()
-            .gap_3()
-            .h(px(40.))
+            .h(px(30.))
             .flex_shrink_0()
-            .px_4()
-            .text_color(rgb(MUTED))
-            .text_size(px(12.))
+            .gap_2()
+            .text_size(px(13.))
             .child(
                 div()
+                    .id("update-status")
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(self.language.text(&self.status).to_owned()),
+                    .child(text)
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
             )
-            .child(
-                row().gap_1().child(format!("v{}", update::CURRENT)).child(
-                    tool("check", "refresh-cw", self.t("Check for updates"))
+            .when(self.ready.is_some(), |b| {
+                b.child(
+                    row()
+                        .id("later")
+                        .rounded_md()
+                        .h(px(30.))
+                        .px_2()
+                        .cursor_pointer()
+                        .hover(|b| b.bg(rgb(LIFT)))
+                        .child(self.t("Tomorrow"))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(ready) = &s.ready {
+                                match ready.postpone() {
+                                    Ok(()) => {
+                                        s.ready = None;
+                                        s.status = "Reminder set for tomorrow".into();
+                                    }
+                                    Err(error) => s.status = error.into(),
+                                }
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    row()
+                        .id("restart")
+                        .h(px(30.))
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(GREEN))
+                        .text_color(rgb(BG))
+                        .hover(|b| b.bg(rgb(0xa6ffde)))
+                        .active(|b| b.bg(rgb(0x63d9b3)))
+                        .child(self.t("Restart now"))
+                        .on_click(cx.listener(|s, _, _, cx| s.restart(cx))),
+                )
+            })
+            .when(!self.checking && self.ready.is_none(), |b| {
+                b.child(
+                    tool("settings-check", "refresh-cw", self.t("Check for updates"))
                         .on_click(cx.listener(|s, _, _, cx| s.check(true, cx))),
-                ),
-            )
+                )
+            })
+    }
+
+    fn footer(&self, cx: &mut Cx) -> impl IntoElement {
+        row()
+            .w_full()
+            .gap_3()
+            .h(px(42.))
+            .flex_shrink_0()
+            .px_4()
+            .text_color(rgb(MUTED))
+            .child(self.update_controls(cx))
     }
 
     fn home(&self, cx: &mut Cx) -> impl IntoElement {
@@ -633,6 +712,27 @@ impl Shell {
                             } else {
                                 "Changes apply immediately."
                             })),
+                    )
+                    .child(
+                        col()
+                            .border_t_1()
+                            .border_color(rgb(LIFT))
+                            .pt_2()
+                            .gap_1()
+                            .child(
+                                row().justify_between().child(self.t("Updates")).child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(MUTED))
+                                        .child(format!("v{}", update::CURRENT)),
+                                ),
+                            )
+                            .child(self.update_controls(cx))
+                            .when(self.ready.is_some(), |b| {
+                                b.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
+                                    self.t("Restarting returns all windows to the desktop."),
+                                ))
+                            }),
                     )
                     .on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, _, _| {
                         if e.position.y > px(BAR as f32) {
@@ -819,9 +919,7 @@ impl Render for Shell {
                     .when(self.view.settings, |b| b.child(self.settings(cx)))
                     .when(!pick && idle, |b| b.child(self.home(cx))),
             )
-            .when(idle || pick || self.view.settings, |b| {
-                b.child(self.footer(cx))
-            })
+            .when(idle || pick, |b| b.child(self.footer(cx)))
     }
 }
 
@@ -868,10 +966,21 @@ pub fn run() {
                     query: String::new(),
                     ready: None,
                     checking: false,
+                    progress: None,
                     status: String::new(),
                 };
                 cx.spawn(async move |weak, cx| {
+                    let mut initial = true;
                     while let Ok(view) = rx.recv().await {
+                        if initial {
+                            initial = false;
+                            if let Some(status) = update::confirm() {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.status = status.into();
+                                    cx.notify();
+                                });
+                            }
+                        }
                         if weak.update(cx, |s, cx| s.accept(view, cx)).is_err() {
                             return;
                         }
@@ -889,7 +998,24 @@ pub fn run() {
                 })
                 .detach();
                 if std::env::var_os("RUSTWORKSPACE_NO_UPDATE").is_none() {
-                    shell.check(false, cx);
+                    if !matches!(
+                        std::env::args().nth(1).as_deref(),
+                        Some("--updated" | "--rollback")
+                    ) {
+                        shell.check(false, cx);
+                    }
+                    let background = cx.background_executor().clone();
+                    cx.spawn(async move |weak, cx| {
+                        loop {
+                            background
+                                .timer(std::time::Duration::from_secs(6 * 3600))
+                                .await;
+                            if weak.update(cx, |s, cx| s.check(false, cx)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                 }
                 shell
             })

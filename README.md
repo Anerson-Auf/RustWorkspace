@@ -6,13 +6,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Anerson-Auf/RustWorkspace/releases/latest/download/RustWorkspace.exe"><strong>Download RustWorkspace.exe</strong></a>
-  &nbsp; · &nbsp; Windows x64 &nbsp; · &nbsp; <a href="https://github.com/Anerson-Auf/RustWorkspace/releases">Releases</a>
+  <a href="https://github.com/Anerson-Auf/RustWorkspace/releases/latest/download/RustWorkspace-setup.exe"><strong>Download the Windows installer</strong></a>
+  &nbsp; · &nbsp; Windows x64 &nbsp; · &nbsp; <a href="https://github.com/Anerson-Auf/RustWorkspace/releases/latest/download/RustWorkspace.exe">Portable EXE</a> &nbsp; · &nbsp; <a href="https://github.com/Anerson-Auf/RustWorkspace/releases">Releases</a>
 </p>
 
 ## Your first group
 
-Save `RustWorkspace.exe` in a writable folder and run it without administrator privileges. Click **Add window** and start typing the name of an open app. Pick a window to turn it into a tab. Use **＋** for the next one.
+Run `RustWorkspace-setup.exe` to install for your Windows account. The installer adds a Start menu shortcut and offers a desktop shortcut. No administrator rights are needed. To remove the app, use **Settings → Apps → Installed apps**. If you prefer the portable version, save `RustWorkspace.exe` in a writable folder.
+
+Click **Add window** and start typing the name of an open app. Pick a window to turn it into a tab. Use **＋** for the next one.
 
 Already dragging a window by its title bar? Hold <kbd>Ctrl</kbd> and drop it on the top bar of RustWorkspace.
 
@@ -43,9 +45,11 @@ Some apps draw their own title bars, open separate dialogs or recreate their win
 
 ## Updates
 
-At startup RustWorkspace checks the latest stable GitHub release and downloads newer versions in the background. Access to this private repository requires [GitHub CLI](https://cli.github.com/) in its default installation folder and a signed-in account with read access. Run `gh auth login` once or download releases manually.
+RustWorkspace checks for stable releases at startup and every six hours. Both installed and portable copies download updates in the background. Access to this private repository requires [GitHub CLI](https://cli.github.com/) in its default installation folder and a signed-in account with read access. Run `gh auth login` once or download releases manually.
 
-When the download icon appears, click it to restore your windows and restart. The app verifies an RSA signature covering the version and the SHA-256 digest of the executable. Set `RUSTWORKSPACE_NO_UPDATE=1` to disable startup checks.
+Open **Settings → Updates** to check manually or see download progress. Choose **Restart now** to return your windows to the desktop and apply the update, or **Tomorrow** to postpone this version for 24 hours. Manual checks bypass that delay.
+
+The app checks the RSA signature over the version and SHA-256 digest before running the update. It keeps a backup until the new shell connects to the window manager. If startup fails, the previous executable is restored. Set `RUSTWORKSPACE_NO_UPDATE=1` to disable automatic checks.
 
 <details>
 <summary><strong>Build and test</strong></summary>
@@ -67,6 +71,6 @@ The last test opens temporary Win32 windows on an interactive desktop. It covers
 
 The GPUI shell draws the tab bar and window picker. A second instance of the same executable manages native handles and holds the original window styles and placement. It waits for Win32 events and pipe messages. The app never captures or streams window contents. If the shell disconnects, the helper restores surviving windows. Killing both processes at once bypasses recovery.
 
-Releases are signed locally in PowerShell 7.4+ with the Windows CNG key `RustWorkspace.update.v1`. Only the public key is checked in. Build and test a clean commit, push a matching lightweight `vX.Y.Z` tag, then run `scripts/release.ps1 -Binary <path-to-exe> -Publish`. GitHub Actions verifies the published binary against the tag and signature.
+Install Inno Setup 6 to package the per-user installer with `scripts/package.ps1 -Binary <path-to-exe>`. Releases are signed locally in PowerShell 7.4+ with the Windows CNG key `RustWorkspace.update.v1`. Only the public key is checked in. Build and test a clean commit, push a matching lightweight `vX.Y.Z` tag, then run `scripts/release.ps1 -Binary <path-to-exe> -Publish`. GitHub Actions verifies the separate signatures for the installer and portable executable against the release tag.
 
 </details>

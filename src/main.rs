@@ -20,10 +20,8 @@ fn main() {
                 let _ = update::apply(pid);
             }
         }
-        arg => {
-            if arg == Some("--updated") {
-                update::cleanup();
-            }
+        _ => {
+            let _running = update::running();
             ui::run();
         }
     }

@@ -3,16 +3,20 @@ use semver::Version;
 use serde::Deserialize;
 use std::{
     fs,
-    io::{self, Read},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    io::Read,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::*,
 };
 
+#[path = "update/windows.rs"]
+mod install;
+pub use install::{apply, confirm, running};
 const API: &str = "repos/Anerson-Auf/RustWorkspace/releases";
 const BIN: &str = "RustWorkspace.exe";
 const SIG: &str = "RustWorkspace.exe.sig";
@@ -42,7 +46,8 @@ pub struct Ready {
     signature: Vec<u8>,
 }
 
-fn get(endpoint: &str, output: fs::File) -> Result<()> {
+type Progress = async_channel::Sender<u8>;
+fn get(endpoint: &str, output: fs::File, limit: u64, progress: Option<&Progress>) -> Result<()> {
     let path = PathBuf::from(std::env::var_os("ProgramFiles").ok_or("Install GitHub CLI.")?)
         .join("GitHub CLI/gh.exe");
     let mut cmd = Command::new(path);
@@ -55,7 +60,9 @@ fn get(endpoint: &str, output: fs::File) -> Result<()> {
     if endpoint != "latest" {
         cmd.args(["-H", "Accept: application/octet-stream"]);
     }
+    let monitor = output.try_clone().map_err(|_| "Could not read the file.")?;
     let mut child = cmd
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .stdout(output)
@@ -63,10 +70,28 @@ fn get(endpoint: &str, output: fs::File) -> Result<()> {
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(|_| "Updates require GitHub CLI.")?;
-    if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 90_000) } != WAIT_OBJECT_0 {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("GitHub timed out.");
+    let start = Instant::now();
+    loop {
+        let result = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 200) };
+        let bytes = monitor.metadata().map_or(0, |m| m.len());
+        if let Some(tx) = progress {
+            let _ = tx.try_send((bytes.saturating_mul(100) / limit).min(100) as u8);
+        }
+        if bytes > limit
+            || (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT)
+            || start.elapsed() > Duration::from_secs(if progress.is_some() { 300 } else { 30 })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if bytes > limit {
+                "Download interrupted."
+            } else {
+                "GitHub timed out."
+            });
+        }
+        if result == WAIT_OBJECT_0 {
+            break;
+        }
     }
     if child.wait().is_ok_and(|s| s.success()) {
         Ok(())
@@ -104,7 +129,13 @@ fn newer(release: &Release, current: &str) -> Option<Version> {
     .then_some(v)
 }
 
-fn download(release: &Release, name: &str, dir: &Path, max: u64) -> Result<PathBuf> {
+fn download(
+    release: &Release,
+    name: &str,
+    dir: &Path,
+    max: u64,
+    progress: Option<&Progress>,
+) -> Result<PathBuf> {
     let asset = release
         .assets
         .iter()
@@ -114,6 +145,8 @@ fn download(release: &Release, name: &str, dir: &Path, max: u64) -> Result<PathB
     get(
         &format!("assets/{}", asset.id),
         fs::File::create_new(&path).map_err(|_| "Folder access denied.")?,
+        asset.size,
+        progress,
     )?;
     if fs::metadata(&path).map(|m| m.len()).ok() != Some(asset.size) {
         return Err("Download interrupted.");
@@ -131,7 +164,25 @@ impl Drop for Cache {
     }
 }
 
-fn fetch(dir: &Path, current: &str) -> Result<Option<Ready>> {
+fn later_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("RustWorkspace")
+            .join("later"),
+    )
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn deferred(value: &str, version: &Version, at: u64) -> bool {
+    value
+        .split_once(' ')
+        .is_some_and(|(v, t)| v == version.to_string() && t.parse::<u64>().unwrap_or(0) > at)
+}
+fn fetch(dir: &Path, current: &str, manual: bool, progress: &Progress) -> Result<Option<Ready>> {
     let cache = dir.join(format!(".rustworkspace-{}", std::process::id()));
     fs::create_dir(&cache).map_err(|_| "Move RustWorkspace to a writable folder.")?;
     let cache = Cache(cache);
@@ -139,6 +190,8 @@ fn fetch(dir: &Path, current: &str) -> Result<Option<Ready>> {
     get(
         "latest",
         fs::File::create_new(&metadata).map_err(|_| "Folder access denied.")?,
+        2 << 20,
+        None,
     )?;
     let release: Release =
         serde_json::from_reader(fs::File::open(metadata).map_err(|_| "Could not read the file.")?)
@@ -146,9 +199,23 @@ fn fetch(dir: &Path, current: &str) -> Result<Option<Ready>> {
     let Some(version) = newer(&release, current) else {
         return Ok(None);
     };
-    let signature =
-        fs::read(download(&release, SIG, &cache.0, 1024)?).map_err(|_| "Signature missing.")?;
-    let binary = download(&release, BIN, &cache.0, LIMIT)?;
+    if !manual
+        && let Some(later) = later_path().and_then(|path| fs::read_to_string(path).ok())
+        && deferred(&later, &version, now())
+    {
+        return Ok(None);
+    }
+    let signature = fs::read(download(&release, SIG, &cache.0, 1024, None)?)
+        .map_err(|_| "Signature missing.")?;
+    let path = dir.join(NEXT);
+    if fs::File::open(&path).is_ok_and(|f| verify(f, &version, &signature)) {
+        return Ok(Some(Ready {
+            version,
+            path,
+            signature,
+        }));
+    }
+    let binary = download(&release, BIN, &cache.0, LIMIT, Some(progress))?;
     if !verify(
         fs::File::open(&binary).map_err(|_| "Could not read the file.")?,
         &version,
@@ -156,7 +223,6 @@ fn fetch(dir: &Path, current: &str) -> Result<Option<Ready>> {
     ) {
         return Err("Invalid update signature.");
     }
-    let path = dir.join(NEXT);
     fs::rename(binary, &path).map_err(|_| "Could not stage the update.")?;
     Ok(Some(Ready {
         version,
@@ -165,18 +231,35 @@ fn fetch(dir: &Path, current: &str) -> Result<Option<Ready>> {
     }))
 }
 
-pub fn check() -> Result<Option<Ready>> {
+pub fn check(manual: bool, progress: Progress) -> Result<Option<Ready>> {
     let path = std::env::current_exe().map_err(|_| "App path unavailable.")?;
     if !path.ends_with(BIN) && !path.ends_with("rustworkspace.exe") {
         return Err("Rename the app to RustWorkspace.exe.");
     }
-    fetch(path.parent().unwrap(), CURRENT)
+    let dir = path.parent().unwrap();
+    let key = dir.join("update-key.der");
+    if key.exists()
+        && fs::read(key).ok().as_deref() != Some(&include_bytes!("../assets/update.der")[..])
+    {
+        return Err("Invalid update signature.");
+    }
+    fetch(dir, CURRENT, manual, &progress)
 }
 
 impl Ready {
+    pub fn postpone(&self) -> Result<()> {
+        let path = later_path().ok_or("Folder access denied.")?;
+        fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| fs::write(path, format!("{} {}", self.version, now() + 86400)))
+            .map_err(|_| "Folder access denied.")
+    }
     pub fn launch(&self) -> Result<()> {
-        let file = fs::File::open(&self.path).map_err(|_| "Check for updates again.")?;
-        if !verify(file, &self.version, &self.signature) {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&self.path)
+            .map_err(|_| "Check for updates again.")?;
+        if !verify(&file, &self.version, &self.signature) {
             return Err("Invalid update signature.");
         }
         Command::new(&self.path)
@@ -184,42 +267,6 @@ impl Ready {
             .spawn()
             .map_err(|_| "Could not launch the update.")?;
         Ok(())
-    }
-}
-
-pub fn apply(pid: u32) -> io::Result<()> {
-    let path = std::env::current_exe()?;
-    if !path.ends_with(NEXT) {
-        return Err(io::Error::other("Unexpected updater path"));
-    }
-    unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let result = WaitForSingleObject(handle, 15000);
-            let _ = CloseHandle(handle);
-            if result != WAIT_OBJECT_0 {
-                return Err(io::Error::other("Application still running"));
-            }
-        }
-    }
-    let bin = path.with_file_name(BIN);
-    let old = path.with_file_name(OLD);
-    fs::rename(&bin, &old)?;
-    let result = fs::copy(&path, &bin).and_then(|_| Command::new(&bin).arg("--updated").spawn());
-    if let Err(error) = result {
-        fs::rename(&old, &bin)?;
-        Command::new(bin).spawn()?;
-        return Err(error);
-    }
-    Ok(())
-}
-
-pub fn cleanup() {
-    if let Ok(path) = std::env::current_exe()
-        && path.ends_with(BIN)
-    {
-        for name in [OLD, NEXT] {
-            let _ = fs::remove_file(path.with_file_name(name));
-        }
     }
 }
 
@@ -246,6 +293,13 @@ mod tests {
         }
     }
     #[test]
+    fn reminder_expires_and_does_not_hide_later_versions() {
+        let v = Version::new(1, 2, 3);
+        assert!(deferred("1.2.3 500", &v, 499));
+        assert!(!deferred("1.2.3 500", &v, 500));
+        assert!(!deferred("1.2.2 500", &v, 499));
+    }
+    #[test]
     fn reject_invalid_signature() {
         assert!(!verify(&b"MZ"[..], &Version::new(1, 0, 1), &[0; 384]));
     }
@@ -254,7 +308,9 @@ mod tests {
     fn verify_release() {
         let dir = std::env::temp_dir().join(format!("rw-verify-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let ready = fetch(&dir, "0.0.0").unwrap().unwrap();
+        let ready = fetch(&dir, "0.0.0", true, &async_channel::bounded(1).0)
+            .unwrap()
+            .unwrap();
         assert_eq!(ready.version.to_string(), CURRENT);
         assert!(!verify(
             fs::File::open(&ready.path).unwrap(),
