@@ -6,4 +6,4 @@
 
 Restart RustWorkspace to apply the update. Add affected windows again using Auto or Managed mode.
 
-Updates require GitHub CLI signed in to an account with access to this private repository. The app retrieves the signature automatically.
+In-app updates use a signed-in GitHub CLI. The app retrieves the signature automatically. You can also download the installer manually.

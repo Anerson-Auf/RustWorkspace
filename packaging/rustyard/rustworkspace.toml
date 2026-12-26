@@ -1,0 +1,12 @@
+name = "RustWorkspace"
+repository = "https://github.com/Anerson-Auf/RustWorkspace"
+description = "Group existing Windows applications into tabs, arrange two panes side by side and detach windows back to the desktop without closing their processes."
+category = "system"
+gui = true
+icon = "https://raw.githubusercontent.com/Anerson-Auf/RustWorkspace/HEAD/assets/icon.png"
+keywords = ["window manager", "split view", "multitasking", "shortcuts", "GPUI"]
+
+[install.windows]
+type = "exe"
+asset_pattern = "RustWorkspace-setup.exe"
+arches = ["x86_64"]

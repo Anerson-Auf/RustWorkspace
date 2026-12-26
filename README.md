@@ -60,7 +60,7 @@ Some apps draw their own title bars, open separate dialogs or recreate their win
 
 ## Updates
 
-RustWorkspace checks for stable releases at startup and every six hours. Both installed and portable copies download updates in the background. Access to this private repository requires [GitHub CLI](https://cli.github.com/) in its default installation folder and a signed-in account with read access. Run `gh auth login` once or download releases manually.
+RustWorkspace checks for stable releases at startup and every six hours. Both installed and portable copies download updates in the background using [GitHub CLI](https://cli.github.com/) in its default installation folder. Sign in once with `gh auth login` or download the [latest installer](https://github.com/Anerson-Auf/RustWorkspace/releases/latest) manually.
 
 Open **Settings → Updates** to check manually or see download progress. Choose **Restart now** to return your windows to the desktop and apply the update, or **Tomorrow** to postpone this version for 24 hours. Manual checks bypass that delay.
 
@@ -91,6 +91,8 @@ For the compositor regression test, point `RW_TEST_CHROMIUM` at a standalone Chr
 
 The GPUI shell draws the tab bar and window picker. A second instance of the same executable manages native handles and holds the original window styles and placement. It waits for Win32 events and pipe messages. The app never captures or streams window contents. If the shell disconnects, the helper restores surviving windows. Killing both processes at once bypasses recovery.
 
-Install Inno Setup 6 to package the per-user installer with `scripts/package.ps1 -Binary <path-to-exe>`. Releases are signed locally in PowerShell 7.4+ with the Windows CNG key `RustWorkspace.update.v1`. Only the public key is checked in. Build and test a clean commit, push a matching lightweight `vX.Y.Z` tag, then run `scripts/release.ps1 -Binary <path-to-exe> -Publish`. GitHub Actions verifies the separate signatures for the installer and portable executable against the release tag.
+Build and test a clean commit on main, then push a matching lightweight `vX.Y.Z` tag. The public repository builds a `windows-candidate` artifact for that tag. Download it into an empty directory outside this checkout. From the tagged commit, run `./scripts/release.ps1 -Candidate <directory> -Publish` in PowerShell 7.4+ with a recent GitHub CLI. The script checks the workflow, tag and commit against GitHub's attestations before signing both files locally with the Windows CNG key `RustWorkspace.update.v1`.
+
+For local packaging, install Inno Setup 6 and use `./scripts/release.ps1 -Binary <path-to-exe>`. Add `-Publish` only for a release. This rebuilds the installer locally, so it will have a different digest. GitHub Actions verifies the separate signatures after publication.
 
 </details>
