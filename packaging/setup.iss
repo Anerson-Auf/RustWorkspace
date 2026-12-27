@@ -38,6 +38,7 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Binary}"; DestDir: "{app}"; DestName: "RustWorkspace.exe"; Flags: ignoreversion
 Source: "..\assets\update.der"; DestDir: "{app}"; DestName: "update-key.der"; Flags: ignoreversion
 
