@@ -433,15 +433,42 @@ impl Node {
     }
 
     fn sibling(&self, id: usize) -> Option<usize> {
-        let Self::Branch { first, second, .. } = self else {
+        let Self::Branch {
+            axis,
+            first,
+            second,
+            ..
+        } = self
+        else {
             return None;
         };
-        for (a, b) in [(first, second), (second, first)] {
-            if matches!(**a,Self::Leaf(ref p) if p.id==id) {
-                return b.find(&|_| true).map(|p| p.id);
-            }
+        if matches!(**first, Self::Leaf(ref p) if p.id == id) {
+            return Some(second.edge_pane(*axis, false));
+        }
+        if matches!(**second, Self::Leaf(ref p) if p.id == id) {
+            return Some(first.edge_pane(*axis, true));
         }
         first.sibling(id).or_else(|| second.sibling(id))
+    }
+
+    fn edge_pane(&self, direction: Axis, end: bool) -> usize {
+        match self {
+            Self::Leaf(p) => p.id,
+            Self::Branch {
+                axis,
+                first,
+                second,
+                ..
+            } => {
+                // Across a perpendicular split both children touch the divider.
+                let next = if *axis == direction && end {
+                    second
+                } else {
+                    first
+                };
+                next.edge_pane(direction, end)
+            }
+        }
     }
 }
 
@@ -540,6 +567,26 @@ mod tests {
         l.flatten();
         assert_eq!(l.pane(0).unwrap().ids, [2, 1, 4]);
         assert_eq!(l.current(), Some(2));
+    }
+
+    #[test]
+    fn merge_uses_the_touching_pane_in_a_nested_split() {
+        for axis in [Axis::Columns, Axis::Rows] {
+            for before in [false, true] {
+                let mut l = Layout::default();
+                for id in 1..=3 {
+                    l.insert(id);
+                }
+                l.dock(3, 0, DropAt::Edge(axis, before));
+                let outer = l.focused;
+                l.dock(2, 0, DropAt::Edge(axis, before));
+                let neighbor = l.focused;
+                l.merge(outer);
+                assert_eq!(l.pane(neighbor).unwrap().ids, [2, 3]);
+                assert_eq!(l.pane(0).unwrap().ids, [1]);
+                assert_eq!(l.current(), Some(3));
+            }
+        }
     }
 
     #[test]
