@@ -275,15 +275,13 @@ fn native_round_trip() {
             SWP_NOACTIVATE | SWP_NOZORDER,
         )
         .unwrap();
-        wait_for(|| {
-            rect(a)
-                == RECT {
-                    left,
-                    top,
-                    right: left + px(600),
-                    bottom: top + px(390),
-                }
-        });
+        let content = RECT {
+            left,
+            top,
+            right: left + px(600),
+            bottom: top + px(390),
+        };
+        wait_for(|| rect(a) == content);
         let _ = ShowWindowAsync(host, SW_MINIMIZE);
         wait_for(|| !visible(a));
         let _ = ShowWindowAsync(host, SW_RESTORE);
@@ -398,6 +396,44 @@ fn native_round_trip() {
         wait_for(|| visible(a) && visible(b) && rect(a).right < rect(b).left);
         drop(manager);
         wait_for(|| [snapshot(a), snapshot(b)] == initial);
+        let placement = |h| {
+            let mut p = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as _,
+                ..Default::default()
+            };
+            GetWindowPlacement(h, &mut p).unwrap();
+            p
+        };
+        let normal = placement(c);
+        for mode in [Mode::Managed, Mode::Embedded] {
+            for state in [SW_SHOWMINNOACTIVE, SW_SHOWMAXIMIZED] {
+                let _ = ShowWindowAsync(c, state);
+                let in_state = || {
+                    if state == SW_SHOWMINNOACTIVE {
+                        IsIconic(c).as_bool()
+                    } else {
+                        IsZoomed(c).as_bool()
+                    }
+                };
+                wait_for(in_state);
+                let original = placement(c);
+                let mut manager = Manager::start(shell, &desk, pid);
+                manager.send(Request::Attach(third, pid, mode));
+                wait_for(|| {
+                    visible(c)
+                        && !IsIconic(c).as_bool()
+                        && !IsZoomed(c).as_bool()
+                        && rect(c) == content
+                });
+                manager.send(Request::Settings);
+                wait_for(|| !visible(c));
+                drop(manager);
+                wait_for(|| visible(c) && in_state());
+                assert_eq!(placement(c).rcNormalPosition, original.rcNormalPosition);
+                SetWindowPlacement(c, &normal).unwrap();
+                wait_for(|| snapshot(c) == initial_c);
+            }
+        }
         let mut manager = Manager::start(shell, &desk, pid);
         let qt = find("qt").unwrap();
         for _ in 0..5 {

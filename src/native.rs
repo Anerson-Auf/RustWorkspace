@@ -277,10 +277,12 @@ impl Guest {
                 surface: h,
                 shell,
             };
+            // Clearing WS_MINIMIZE in the style alone leaves the window iconic.
+            if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
             if !keep_mapped {
                 let _ = ShowWindow(h, SW_HIDE);
-            } else if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
-                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             }
             let borderless =
                 style & !(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE | WS_MINIMIZE | WS_VISIBLE).0;

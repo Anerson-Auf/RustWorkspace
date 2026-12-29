@@ -7,6 +7,7 @@
 - Refreshing the window picker keeps the same window selected when the order changes. Long lists render only the rows needed for scrolling.
 - Managed Chromium, Discord and Telegram windows now stay mapped during tab switches where supported. Returning to a tab requests a fresh frame to prevent a black surface.
 - Restoring or detaching an inactive tab also releases its temporary visibility mask.
+- Adding a minimized window now opens it at pane size in both hosting modes. It returns to its original state when the group closes.
 
 Restart RustWorkspace to apply the update. Add affected windows again using Auto or Managed mode.
 
