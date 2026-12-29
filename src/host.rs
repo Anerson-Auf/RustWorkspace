@@ -426,9 +426,10 @@ impl Host {
                 return Ok(());
             }
             Request::Step(dir) | Request::StepIn(_, dir) => {
-                if let Request::StepIn(id, _) = cmd
-                    && self.layout.pane(id).is_some()
-                {
+                if let Request::StepIn(id, _) = cmd {
+                    if self.layout.pane(id).is_none() {
+                        return Ok(());
+                    }
                     self.layout.focused = id;
                 }
                 if let Some(id) = self.layout.next_tab(dir) {

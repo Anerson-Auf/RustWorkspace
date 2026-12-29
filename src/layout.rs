@@ -324,17 +324,22 @@ impl Layout {
         let Some(source) = self.owner(tab) else {
             return;
         };
-        if self.pane(target).is_none() {
+        let Some(destination) = self.pane(target) else {
             return;
-        }
+        };
+        let position = if let DropAt::Tab(other) = at {
+            let Some(index) = destination.ids.iter().position(|v| *v == other) else {
+                return;
+            };
+            Some(index)
+        } else {
+            None
+        };
         if source.id == target {
             if source.ids.len() == 1 {
                 return;
             }
-            if let DropAt::Tab(other) = at {
-                let Some(j) = source.ids.iter().position(|v| *v == other) else {
-                    return;
-                };
+            if let Some(j) = position {
                 let i = source.ids.iter().position(|v| *v == tab).unwrap();
                 let p = self.root.pane_mut(target).unwrap();
                 p.ids.remove(i);
@@ -350,12 +355,7 @@ impl Layout {
         match at {
             DropAt::Center | DropAt::Tab(_) => {
                 let p = self.root.pane_mut(target).unwrap();
-                let pos = if let DropAt::Tab(other) = at {
-                    p.ids.iter().position(|v| *v == other)
-                } else {
-                    None
-                };
-                p.ids.insert(pos.unwrap_or(p.ids.len()), tab);
+                p.ids.insert(position.unwrap_or(p.ids.len()), tab);
                 p.selected = Some(tab);
             }
             DropAt::Edge(axis, before) => {

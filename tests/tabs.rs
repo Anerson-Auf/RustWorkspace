@@ -264,6 +264,35 @@ mod host {
     }
 
     #[test]
+    fn stale_scroll_cannot_switch_tabs_in_another_pane() {
+        let mut group = Group::new();
+        for id in 1..=3 {
+            group.attach(id, Mode::Managed);
+        }
+        group.send(Request::Split(Axis::Columns));
+        let closed = group.host.layout.focused;
+        window(3, |w| *w = Window::default());
+        group.send(Request::StepIn(closed, 1));
+        group.assert_tabs(&[1, 2], Some(2));
+    }
+
+    #[test]
+    fn stale_drop_cannot_move_a_tab_after_its_target_closed() {
+        let mut group = Group::new();
+        for id in 1..=3 {
+            group.attach(id, Mode::Managed);
+        }
+        group.send(Request::Split(Axis::Columns));
+        let source = group.host.layout.focused;
+        group.send(Request::Drag(3));
+        window(2, |w| *w = Window::default());
+        group.send(Request::Dock(3, 0, DropAt::Tab(2)));
+        assert_eq!(group.host.layout.owner(3).unwrap().id, source);
+        assert!(visible(1) && visible(3));
+        assert!(desktop(|d| d.timer.is_none()));
+    }
+
+    #[test]
     fn detaching_skips_a_closed_neighbor() {
         let mut group = Group::new();
         for id in 1..=3 {

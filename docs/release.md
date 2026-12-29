@@ -2,6 +2,7 @@
 
 - Fixed a Split View race that could leave active windows behind the workspace after a split, resize or focus change.
 - Merging a pane in a nested layout now moves its tabs to a pane that shares the divider.
+- Scrolling over a closing pane or dropping onto a closed tab no longer changes another group.
 - Managed Chromium, Discord and Telegram windows now stay mapped during tab switches where supported. Returning to a tab requests a fresh frame to prevent a black surface.
 - Restoring or detaching an inactive tab also releases its temporary visibility mask.
 
