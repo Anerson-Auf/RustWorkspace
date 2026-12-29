@@ -342,7 +342,12 @@ fn native_round_trip() {
         let left = rect(b);
         let picker = manager.send(Request::Split(Axis::Rows));
         assert_eq!(picker.splitting, Some(Axis::Rows));
-        let nested = manager.send(Request::Attach(third, pid, Mode::Managed));
+        let nested = manager.send(Request::Choose(
+            picker.layout.focused,
+            third,
+            pid,
+            Mode::Managed,
+        ));
         let inner = nested.layout.geometry(Frame::new(600., 390.)).bars[1].id;
         wait_for(|| {
             visible(a)
@@ -384,7 +389,12 @@ fn native_round_trip() {
         let picker = manager.send(Request::Split(Axis::Columns));
         assert_eq!(picker.splitting, Some(Axis::Columns));
         assert!(picker.picker.is_some());
-        manager.send(Request::Attach(other, pid, Mode::Embedded));
+        manager.send(Request::Choose(
+            picker.layout.focused,
+            other,
+            pid,
+            Mode::Embedded,
+        ));
         wait_for(|| visible(a) && visible(b) && rect(a).right < rect(b).left);
         drop(manager);
         wait_for(|| [snapshot(a), snapshot(b)] == initial);

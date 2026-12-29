@@ -264,6 +264,48 @@ mod host {
     }
 
     #[test]
+    fn closing_the_destination_cancels_the_picker_and_queued_selection() {
+        for split in [true, false] {
+            let mut group = Group::new();
+            group.attach(1, Mode::Managed);
+            group.attach(2, Mode::Managed);
+            group.send(Request::Split(Axis::Columns));
+            let target = group.host.layout.focused;
+            group.send(if split {
+                Request::Split(Axis::Rows)
+            } else {
+                Request::PickIn(target)
+            });
+            let item = group.host.picker.as_ref().unwrap()[0].clone();
+            window(2, |w| *w = Window::default());
+            group.host.destroyed(hwnd(2), 1, &mut Vec::new()).unwrap();
+            assert!(group.host.splitting.is_none() && group.host.picker.is_none());
+            group.send(Request::Choose(target, item.id, item.pid, Mode::Auto));
+            group.assert_restored(item.id);
+            group.assert_tabs(&[1], Some(1));
+        }
+    }
+
+    #[test]
+    fn picker_survives_an_unrelated_close_but_accepts_only_one_choice() {
+        let mut group = Group::new();
+        group.attach(1, Mode::Managed);
+        group.attach(2, Mode::Managed);
+        group.send(Request::Split(Axis::Columns));
+        group.send(Request::Split(Axis::Rows));
+        let target = group.host.layout.focused;
+        let item = group.host.picker.as_ref().unwrap()[0].clone();
+        let choose = || Request::Choose(target, item.id, item.pid, Mode::Auto);
+        window(1, |w| *w = Window::default());
+        group.send(choose());
+        group.send(choose());
+        assert!(group.host.layout.divided());
+        assert_eq!(group.host.layout.current(), Some(item.id));
+        assert_eq!(group.host.tabs.len(), 2);
+        assert!(visible(2) && visible(item.id));
+    }
+
+    #[test]
     fn stale_scroll_cannot_switch_tabs_in_another_pane() {
         let mut group = Group::new();
         for id in 1..=3 {

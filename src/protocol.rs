@@ -43,6 +43,7 @@ pub enum Request {
     Resize(usize, u16, bool),
     Settings,
     Cancel,
+    Choose(usize, usize, u32, Mode),
     Attach(usize, u32, Mode),
     Select(usize),
     StepIn(usize, i32),

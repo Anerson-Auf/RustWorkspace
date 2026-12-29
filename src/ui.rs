@@ -336,7 +336,12 @@ impl Shell {
             }
             "enter" => {
                 if let Some(v) = self.filtered().get(self.cursor) {
-                    self.send(Request::Attach(v.id, v.pid, self.mode))
+                    self.send(Request::Choose(
+                        self.view.layout.focused,
+                        v.id,
+                        v.pid,
+                        self.mode,
+                    ))
                 }
             }
             "backspace" => {
@@ -884,6 +889,7 @@ impl Shell {
             .track_scroll(&self.scroll)
             .gap_1();
         let items = self.filtered();
+        let target = self.view.layout.focused;
         if items.is_empty() {
             list = list.child(
                 div()
@@ -919,9 +925,9 @@ impl Shell {
                     .child(div().min_w_0().flex_1().truncate().child(title.clone()))
                     .child(icon("plus", 15.))
                     .tooltip(move |_, cx| tooltip_view(title.clone(), cx))
-                    .on_click(
-                        cx.listener(move |s, _, _, _| s.send(Request::Attach(id, pid, s.mode))),
-                    ),
+                    .on_click(cx.listener(move |s, _, _, _| {
+                        s.send(Request::Choose(target, id, pid, s.mode))
+                    })),
             );
         }
         col().size_full().items_center().px_4().pt_4().child(

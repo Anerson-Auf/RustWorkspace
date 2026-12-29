@@ -256,7 +256,12 @@ impl Host {
         if self.drag.is_some_and(|(_, source)| source == id) {
             self.stop_drag();
         }
+        let target = self.layout.focused;
         self.layout.remove(id);
+        if self.picker.is_some() && self.layout.pane(target).is_none_or(|p| p.ids.is_empty()) {
+            self.picker = None;
+            self.splitting = None;
+        }
         self.tabs.remove(i);
     }
 
@@ -278,6 +283,8 @@ impl Host {
         if matches!(
             cmd,
             Request::Attach(..)
+                | Request::Choose(..)
+                | Request::PickIn(_)
                 | Request::Detach(_)
                 | Request::Select(_)
                 | Request::Step(_)
@@ -323,7 +330,13 @@ impl Host {
                 self.picker = None;
                 self.sync(true, true);
             }
-            Request::Attach(id, process, mode) => {
+            Request::Choose(_, id, process, mode) | Request::Attach(id, process, mode) => {
+                // A click can be queued while the destination pane is closing.
+                if let Request::Choose(target, ..) = cmd
+                    && (self.picker.is_none() || self.layout.focused != target)
+                {
+                    return Ok(());
+                }
                 let attached_at = unsafe { GetMessageTime() as u32 };
                 let item = candidate(hwnd(id), self.shell)
                     .filter(|v| v.pid == process)
