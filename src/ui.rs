@@ -52,11 +52,10 @@ struct Shell {
     view: View,
     mode: Mode,
     focus: FocusHandle,
-    cursor: usize,
-    scroll: ScrollHandle,
+    choices: WindowList,
+    scroll: UniformListScrollHandle,
     tabs: HashMap<usize, ScrollHandle>,
     resizing: Option<Resizing>,
-    query: String,
     ready: Option<update::Ready>,
     checking: bool,
     progress: Option<u8>,
@@ -71,15 +70,50 @@ fn tab_to_reveal(previous: Option<&Pane>, pane: &Pane) -> Option<usize> {
     pane.ids.iter().position(|id| *id == active)
 }
 
-fn matching_windows<'a>(view: &'a View, query: &str) -> Vec<&'a Item> {
-    let q = query.to_lowercase();
-    view.picker
-        .iter()
-        .flatten()
-        .filter(|v| {
-            q.is_empty() || v.title.to_lowercase().contains(&q) || v.app.to_lowercase().contains(&q)
-        })
-        .collect()
+#[derive(Default)]
+struct WindowList {
+    query: String,
+    rows: Vec<usize>,
+    cursor: usize,
+}
+
+impl WindowList {
+    fn item<'a>(&self, view: &'a View, row: usize) -> Option<&'a Item> {
+        view.picker.as_ref()?.get(*self.rows.get(row)?)
+    }
+
+    fn filter(&mut self, view: &View) {
+        let query = self.query.to_lowercase();
+        self.cursor = 0;
+        self.rows.clear();
+        for (i, item) in view.picker.iter().flatten().enumerate() {
+            if query.is_empty()
+                || item.title.to_lowercase().contains(&query)
+                || item.app.to_lowercase().contains(&query)
+            {
+                self.rows.push(i);
+            }
+        }
+    }
+
+    fn refresh(&mut self, previous: &View, view: &View) {
+        let cursor = self.cursor;
+        let selected = self.item(previous, cursor);
+        self.filter(view);
+        if let Some(selected) = selected {
+            self.cursor = (0..self.rows.len())
+                .find(|&i| {
+                    self.item(view, i)
+                        .is_some_and(|item| item.id == selected.id && item.pid == selected.pid)
+                })
+                .unwrap_or_else(|| cursor.min(self.rows.len().saturating_sub(1)));
+        }
+    }
+
+    fn step(&mut self, forward: bool) {
+        let count = self.rows.len().max(1);
+        self.cursor = (self.cursor + if forward { 1 } else { count - 1 }) % count;
+    }
 }
 
 fn row() -> Div {
@@ -251,18 +285,26 @@ impl Shell {
                 scroll.scroll_to_item(i);
             }
         }
-        if self.view.picker.is_none() || view.picker.is_none() {
-            self.query.clear();
-            self.cursor = 0;
-            self.scroll = ScrollHandle::new();
+        if self.view.picker.is_some() && view.picker.is_some() {
+            let cursor = self.choices.cursor;
+            self.choices.refresh(&self.view, &view);
+            if cursor != self.choices.cursor {
+                self.reveal_choice();
+            }
+        } else if self.view.picker.is_some() || view.picker.is_some() {
+            self.choices = WindowList::default();
+            self.choices.filter(&view);
+            self.scroll = UniformListScrollHandle::new();
         }
         self.view = view;
-        self.cursor = self.cursor.min(self.filtered().len().saturating_sub(1));
         cx.notify();
     }
 
-    fn filtered(&self) -> Vec<&Item> {
-        matching_windows(&self.view, &self.query)
+    fn reveal_choice(&self) {
+        if !self.choices.rows.is_empty() {
+            self.scroll
+                .scroll_to_item(self.choices.cursor, ScrollStrategy::Nearest);
+        }
     }
 
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
@@ -322,11 +364,12 @@ impl Shell {
             }
             return;
         }
-        let count = self.filtered().len().max(1);
         match key.key.as_str() {
             "escape" => self.send(Request::Cancel),
-            "up" => self.cursor = (self.cursor + count - 1) % count,
-            "down" => self.cursor = (self.cursor + 1) % count,
+            "up" | "down" => {
+                self.choices.step(key.key == "down");
+                self.reveal_choice();
+            }
             "tab" => {
                 self.mode = match self.mode {
                     Mode::Auto => Mode::Managed,
@@ -335,7 +378,7 @@ impl Shell {
                 }
             }
             "enter" => {
-                if let Some(v) = self.filtered().get(self.cursor) {
+                if let Some(v) = self.choices.item(&self.view, self.choices.cursor) {
                     self.send(Request::Choose(
                         self.view.layout.focused,
                         v.id,
@@ -345,22 +388,23 @@ impl Shell {
                 }
             }
             "backspace" => {
-                self.query.pop();
-                self.cursor = 0;
+                self.choices.query.pop();
+                self.choices.filter(&self.view);
+                self.reveal_choice();
             }
             "f5" => self.send(Request::Pick),
             _ => {
                 if !key.modifiers.control
                     && !key.modifiers.alt
-                    && self.query.len() < 100
+                    && self.choices.query.len() < 100
                     && let Some(ch) = key.key_char.as_ref()
                 {
-                    self.query.push_str(ch);
-                    self.cursor = 0;
+                    self.choices.query.push_str(ch);
+                    self.choices.filter(&self.view);
+                    self.reveal_choice();
                 }
             }
         }
-        self.scroll.scroll_to_item(self.cursor);
         cx.notify();
     }
 
@@ -882,54 +926,28 @@ impl Shell {
                     })),
             );
         }
-        let mut list = col()
-            .id("list")
+        let list = if self.choices.rows.is_empty() {
+            div()
+                .py_4()
+                .text_color(rgb(MUTED))
+                .child(self.t("No matching windows. Refresh or try a different search."))
+                .into_any_element()
+        } else {
+            uniform_list(
+                "list",
+                self.choices.rows.len(),
+                cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|i| s.choice_row(i, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .w_full()
             .min_h_0()
-            .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .gap_1();
-        let items = self.filtered();
-        let target = self.view.layout.focused;
-        if items.is_empty() {
-            list = list.child(
-                div()
-                    .py_4()
-                    .text_color(rgb(MUTED))
-                    .child(self.t("No matching windows. Refresh or try a different search.")),
-            );
-        }
-        for (i, item) in items.iter().enumerate() {
-            let (id, pid) = (item.id, item.pid);
-            let title = item.title.clone();
-            list = list.child(
-                row()
-                    .id(("item", id))
-                    .w_full()
-                    .px_3()
-                    .h(px(44.))
-                    .gap_3()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .rounded_md()
-                    .hover(|b| b.bg(rgb(LIFT)))
-                    .when(i == self.cursor, |b| {
-                        b.bg(rgb(0x1b302e)).border_l_2().border_color(rgb(GREEN))
-                    })
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .truncate()
-                            .text_color(rgb(GREEN))
-                            .child(item.app.clone()),
-                    )
-                    .child(div().min_w_0().flex_1().truncate().child(title.clone()))
-                    .child(icon("plus", 15.))
-                    .tooltip(move |_, cx| tooltip_view(title.clone(), cx))
-                    .on_click(cx.listener(move |s, _, _, _| {
-                        s.send(Request::Choose(target, id, pid, s.mode))
-                    })),
-            );
-        }
+            .into_any_element()
+        };
         col().size_full().items_center().px_4().pt_4().child(
             col()
                 .id("picker")
@@ -974,11 +992,16 @@ impl Shell {
                         .flex_shrink_0()
                         .text_color(rgb(MUTED))
                         .child(icon("search", 16.))
-                        .child(div().flex_1().truncate().child(if self.query.is_empty() {
-                            self.t("Type a window or app name…").into()
-                        } else {
-                            self.query.clone()
-                        })),
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .child(if self.choices.query.is_empty() {
+                                    self.t("Type a window or app name…").into()
+                                } else {
+                                    self.choices.query.clone()
+                                }),
+                        ),
                 )
                 .child(modes)
                 .child(
@@ -1002,6 +1025,42 @@ impl Shell {
                         s.send(Request::Cancel)
                     }
                 })),
+        )
+    }
+
+    fn choice_row(&self, i: usize, cx: &mut Cx) -> Option<Div> {
+        let item = self.choices.item(&self.view, i)?;
+        let (id, pid) = (item.id, item.pid);
+        let title = item.title.clone();
+        let target = self.view.layout.focused;
+        Some(
+            div().w_full().h(px(48.)).child(
+                row()
+                    .id(SharedString::from(format!("window-{pid}-{id}")))
+                    .w_full()
+                    .px_3()
+                    .h(px(44.))
+                    .gap_3()
+                    .cursor_pointer()
+                    .rounded_md()
+                    .hover(|b| b.bg(rgb(LIFT)))
+                    .when(i == self.choices.cursor, |b| {
+                        b.bg(rgb(0x1b302e)).border_l_2().border_color(rgb(GREEN))
+                    })
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .truncate()
+                            .text_color(rgb(GREEN))
+                            .child(item.app.clone()),
+                    )
+                    .child(div().min_w_0().flex_1().truncate().child(title.clone()))
+                    .child(icon("plus", 15.))
+                    .tooltip(move |_, cx| tooltip_view(title.clone(), cx))
+                    .on_click(cx.listener(move |s, _, _, _| {
+                        s.send(Request::Choose(target, id, pid, s.mode))
+                    })),
+            ),
         )
     }
 }
@@ -1091,11 +1150,10 @@ pub fn run() {
                     view: View::default(),
                     focus,
                     mode: Mode::Auto,
-                    cursor: 0,
-                    scroll: ScrollHandle::new(),
+                    choices: WindowList::default(),
+                    scroll: UniformListScrollHandle::new(),
                     tabs: HashMap::new(),
                     resizing: None,
-                    query: String::new(),
                     ready: None,
                     checking: false,
                     progress: None,
@@ -1159,7 +1217,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Mode, Pane, View, matching_windows, tab_to_reveal};
+    use super::{Item, Mode, Pane, View, WindowList, tab_to_reveal};
 
     #[test]
     fn reveal_selected_tab_when_its_index_changes() {
@@ -1179,6 +1237,79 @@ mod tests {
     }
 
     #[test]
+    fn picker_refresh_keeps_the_highlighted_window_after_reordering() {
+        let view = |ids: &[usize]| View {
+            picker: Some(
+                ids.iter()
+                    .map(|&id| Item {
+                        id,
+                        pid: 7,
+                        title: format!("Document {id}"),
+                        app: "Editor".into(),
+                        mode: Mode::Auto,
+                    })
+                    .collect(),
+            ),
+            ..View::default()
+        };
+        let initial = view(&[1, 21, 22, 23]);
+        let mut refreshed = view(&[22, 1, 23, 21]);
+        let mut choices = WindowList {
+            query: "2".into(),
+            ..Default::default()
+        };
+        choices.filter(&initial);
+        choices.step(true);
+        choices.refresh(&initial, &refreshed);
+        assert_eq!(choices.cursor, 0);
+        choices.refresh(&refreshed, &initial);
+        assert_eq!(choices.cursor, 1);
+        refreshed.picker.as_mut().unwrap()[0].pid = 8;
+        choices.refresh(&initial, &refreshed);
+        assert_eq!(choices.cursor, 1);
+        choices.refresh(&refreshed, &view(&[]));
+        assert_eq!(choices.cursor, 0);
+    }
+
+    #[test]
+    fn picker_navigation_wraps_and_tracks_rows_in_large_lists() {
+        let view = View {
+            picker: Some(
+                (0..10_000)
+                    .map(|id| Item {
+                        id,
+                        pid: 1,
+                        title: format!("Window {id}"),
+                        app: "Editor".into(),
+                        mode: Mode::Auto,
+                    })
+                    .collect(),
+            ),
+            ..View::default()
+        };
+        let mut choices = WindowList::default();
+        choices.filter(&view);
+        choices.step(false);
+        assert_eq!(choices.item(&view, choices.cursor).unwrap().id, 9999);
+        choices.step(true);
+        assert_eq!(choices.cursor, 0);
+        choices.query = "window 99".into();
+        choices.filter(&view);
+        assert_eq!(choices.rows.len(), 111);
+        for range in [0..5, 65..85, 100..111] {
+            let rows = range
+                .clone()
+                .map(|i| choices.item(&view, i).unwrap().id)
+                .collect::<Vec<_>>();
+            assert_eq!(rows, choices.rows[range]);
+        }
+        choices.query.push('x');
+        choices.filter(&view);
+        choices.step(false);
+        assert!(choices.item(&view, choices.cursor).is_none());
+    }
+
+    #[test]
     fn picker_filters_by_title_or_app_without_changing_identity() {
         let item = |id| Item {
             id,
@@ -1191,11 +1322,22 @@ mod tests {
             picker: Some(vec![item(1), item(2)]),
             ..View::default()
         };
-        assert_eq!(matching_windows(&view, "EDITOR").len(), 2);
-        let matches = matching_windows(&view, "замЕТки 2");
-        assert_eq!((matches[0].id, matches[0].pid), (2, 10));
-        assert!(matching_windows(&view, "unknown").is_empty());
+        let mut choices = WindowList {
+            query: "EDITOR".into(),
+            ..Default::default()
+        };
+        choices.filter(&view);
+        assert_eq!(choices.rows.len(), 2);
+        choices.query = "замЕТки 2".into();
+        choices.filter(&view);
+        let found = choices.item(&view, 0).unwrap();
+        assert_eq!((found.id, found.pid), (2, 10));
+        choices.query = "unknown".into();
+        choices.filter(&view);
+        assert!(choices.rows.is_empty());
         view.picker = None;
-        assert!(matching_windows(&view, "").is_empty());
+        choices.query.clear();
+        choices.filter(&view);
+        assert!(choices.rows.is_empty());
     }
 }
